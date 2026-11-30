@@ -35,6 +35,13 @@ public class ForwardController extends BaseController {
     private final Semaphore healthStatusRequests = new Semaphore(16);
     private final Semaphore diagnosisRequests = new Semaphore(8);
 
+    private Long positiveId(Object value) {
+        try {
+            long id = Long.parseLong(String.valueOf(value));
+            return id > 0 ? id : null;
+        } catch (NumberFormatException e) { return null; }
+    }
+
     @LogAnnotation
     @PostMapping("/create")
     public R create(@Validated @RequestBody ForwardDto forwardDto) {
@@ -56,28 +63,59 @@ public class ForwardController extends BaseController {
     @LogAnnotation
     @PostMapping("/delete")
     public R delete(@RequestBody Map<String, Object> params) {
-        Long id = Long.valueOf(params.get("id").toString());
+        Long id = positiveId(params.get("id"));
+        if (id == null) return R.err("转发 ID 必须为正整数");
         return withPermit(cleanupRequests, "转发清理操作繁忙，请稍后重试", () -> forwardService.deleteForward(id));
     }
 
+    @RequireRole
+    @GetMapping("/pending-cleanup")
+    public R pendingCleanup(@RequestParam(defaultValue="0") long after){
+        if(after<0)return R.err("游标必须为非负整数");
+        var rows=intents.detachedAfter(after);
+        for (var row: rows) {
+            long id=((Number)row.get("id")).longValue();
+            row.put("pendingReason",pauses.pendingReason(id));
+            row.put("retirableNodes",intents.offlineRemaining(id));
+        }
+        return R.ok(rows);
+    }
+
     @LogAnnotation
+    @RequireRole
+    @PostMapping("/confirm-retired")
+    public R confirmRetired(@RequestBody Map<String,Object> params){
+        Long id=positiveId(params.get("id")),node=positiveId(params.get("nodeId"));
+        if(id==null || node==null || !Boolean.TRUE.equals(params.get("confirmedRetired")))
+            return R.err("请确认节点已退役且旧配置已清除");
+        return com.admin.common.utils.WebSocketServer.whileOffline(node,()->intents.confirmRetired(id,node))
+            ?R.ok("已登记管理员确认的退役端"):R.err("节点在线、清理进行中或没有对应的待确认项");
+    }
+    @javax.annotation.Resource private com.admin.service.ForwardIntentService intents;
+    @javax.annotation.Resource private com.admin.service.QuotaPauseService pauses;
+
+    @LogAnnotation
+    @RequireRole
     @PostMapping("/force-delete")
     public R forceDelete(@RequestBody Map<String, Object> params) {
-        Long id = Long.valueOf(params.get("id").toString());
+        Long id = positiveId(params.get("id"));
+        if (id == null) return R.err("转发 ID 必须为正整数");
         return withPermit(cleanupRequests, "转发清理操作繁忙，请稍后重试", () -> forwardService.forceDeleteForward(id));
     }
 
     @LogAnnotation
     @PostMapping("/pause")
     public R pause(@RequestBody Map<String, Object> params) {
-        Long id = Long.valueOf(params.get("id").toString());
+        Long id = positiveId(params.get("id"));
+        if (id == null) return R.err("转发 ID 必须为正整数");
         return withPermit(cleanupRequests, "转发清理操作繁忙，请稍后重试", () -> forwardService.pauseForward(id));
     }
 
     @LogAnnotation
     @PostMapping("/resume")
     public R resume(@RequestBody Map<String, Object> params) {
-        Long id = Long.valueOf(params.get("id").toString());
+        Long id = positiveId(params.get("id"));
+        if (id == null) return R.err("转发 ID 必须为正整数");
         return withPermit(configurationRequests, "转发配置操作繁忙，请稍后重试", () -> forwardService.resumeForward(id));
     }
 
@@ -89,7 +127,8 @@ public class ForwardController extends BaseController {
     @LogAnnotation
     @PostMapping("/diagnose")
     public R diagnoseForward(@RequestBody Map<String, Object> params) {
-        Long forwardId = Long.valueOf(params.get("forwardId").toString());
+        Long forwardId = positiveId(params.get("forwardId"));
+        if (forwardId == null) return R.err("转发 ID 必须为正整数");
         return withPermit(diagnosisRequests, "当前诊断请求较多，系统繁忙，请稍后再试", () -> forwardService.diagnoseForward(forwardId));
     }
 

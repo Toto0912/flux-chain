@@ -118,7 +118,7 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 	enableStats := true
 	observerPeriod = 5 * time.Second
 
-	if cfg.Metadata != nil {
+	if len(cfg.Metadata) > 0 {
 		md := metadata.NewMetadata(cfg.Metadata)
 		ppv = mdutil.GetInt(md, parsing.MDKeyProxyProtocol)
 		if v := mdutil.GetString(md, parsing.MDKeyInterface); v != "" {
@@ -155,7 +155,7 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 
 	if enableStats {
 		resetTraffic := true
-		if cfg.Metadata != nil {
+		if len(cfg.Metadata) > 0 {
 			md := metadata.NewMetadata(cfg.Metadata)
 			if md.IsExists(parsing.MDKeyObserverResetTraffic) {
 				resetTraffic = mdutil.GetBool(md, parsing.MDKeyObserverResetTraffic)
@@ -259,6 +259,7 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 	}
 	tlsConfig, err = tls_util.LoadServerConfig(tlsCfg)
 	if err != nil {
+		_ = ln.Close()
 		handlerLogger.Error(err)
 		return nil, err
 	}
@@ -330,6 +331,7 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 			handler.NetnsOption(netnsIn),
 		)
 	} else {
+		ln.Close()
 		return nil, fmt.Errorf("unknown handler: %s", cfg.Handler.Type)
 	}
 
@@ -360,6 +362,7 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 	}
 	handlerLogger.Debugf("metadata: %v", cfg.Handler.Metadata)
 	if err := h.Init(metadata.NewMetadata(cfg.Handler.Metadata)); err != nil {
+		ln.Close()
 		handlerLogger.Error("init: ", err)
 		return nil, err
 	}

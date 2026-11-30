@@ -24,7 +24,11 @@ echo_key=${2:-}
 echo_port=${3:-19302}
 [[ "$base_url" == http://* || "$base_url" == https://* ]] || fail '请提供安装命令中的面板下载地址。'
 [[ "$echo_key" =~ ^[a-fA-F0-9]{64}$ ]] || fail '请提供面板生成的 64 位十六进制 UDP 回显密钥。'
-[[ "$echo_port" =~ ^[0-9]+$ ]] && (( echo_port >= 1 && echo_port <= 65535 )) || fail 'UDP 回显端口必须为 1 到 65535 之间的整数。'
+[[ "$echo_port" =~ ^[0-9]{1,6}$ ]] && (( 10#$echo_port >= 1 && 10#$echo_port <= 65535 )) || fail 'UDP 回显端口必须为 1 到 65535 之间的整数。'
+echo_port=$((10#$echo_port))
+bind_cap=""
+threshold=$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start 2>/dev/null || echo 1024)
+if (( echo_port < threshold )); then bind_cap="AmbientCapabilities=CAP_NET_BIND_SERVICE"; fi
 [[ $(id -u) == 0 ]] || fail '请使用 root 或 sudo 运行。'
 [[ $(uname -s) == Linux ]] || fail 'UDP 回显服务需要 Linux。'
 
@@ -52,7 +56,7 @@ checksum=$(awk -v binary="$binary" '$2 == binary {print $1; exit}' "$tmp_dir/SHA
 [[ "$checksum" =~ ^[a-fA-F0-9]{64}$ ]] || fail '校验文件缺少本机架构的记录。'
 (cd "$tmp_dir" && printf '%s  %s\n' "$checksum" "$binary" | sha256sum -c -)
 
-cat > "$tmp_dir/fluxchain-udp-echo.service" <<'UNIT'
+cat > "$tmp_dir/fluxchain-udp-echo.service" <<UNIT
 [Unit]
 Description=FluxChain UDP echo
 After=network.target
@@ -65,6 +69,7 @@ TimeoutStartSec=10s
 Restart=on-failure
 RestartSec=2s
 DynamicUser=yes
+$bind_cap
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

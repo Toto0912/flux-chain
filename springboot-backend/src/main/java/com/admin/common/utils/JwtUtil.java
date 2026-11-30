@@ -26,7 +26,7 @@ public class JwtUtil {
     
     private static String SECRET_KEY;
     
-    // token有效期，7天
+    // token有效期，90天
     private static final long EXPIRE_TIME = 90L * 24 * 60 * 60 * 1000;
     // 算法
     private static final String ALGORITHM = "HmacSHA256";
@@ -58,6 +58,7 @@ public class JwtUtil {
 
             // Payload
             Map<String, Object> payload = new HashMap<>();
+            payload.put("credential", calculateSignature("credential-v1", user.getId() + "/" + user.getPwd()));
             payload.put("sub", user.getId().toString());
             payload.put("iat", now.getTime() / 1000); // 发布时间
             payload.put("exp", expireDate.getTime() / 1000); // 过期时间
@@ -102,7 +103,8 @@ public class JwtUtil {
 
             // 验证签名
             String expectedSignature = calculateSignature(encodedHeader, encodedPayload);
-            if (!expectedSignature.equals(signature)) {
+            if (!java.security.MessageDigest.isEqual(expectedSignature.getBytes(StandardCharsets.US_ASCII),
+                    signature.getBytes(StandardCharsets.US_ASCII))) {
                 return false;
             }
 
@@ -183,6 +185,14 @@ public class JwtUtil {
      * @return 签名
      * @throws Exception 签名计算异常
      */
+    public static boolean currentCredential(String token, User user) {
+        try {
+            String payload = new String(Base64.getUrlDecoder().decode(token.split("\\.")[1]), StandardCharsets.UTF_8);
+            return calculateSignature("credential-v1", user.getId() + "/" + user.getPwd())
+                    .equals(JSON.parseObject(payload).getString("credential"));
+        } catch (Exception invalid) { return false; }
+    }
+
     private static String calculateSignature(String encodedHeader, String encodedPayload) throws Exception {
         String content = encodedHeader + "." + encodedPayload;
         Mac hmac = Mac.getInstance(ALGORITHM);

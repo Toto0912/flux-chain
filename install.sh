@@ -1,6 +1,6 @@
 #!/bin/bash
 # 自动获取同版本的节点程序，也支持 -b 指定离线文件。
-RELEASE_VERSION="1.1.7"
+RELEASE_VERSION="1.1.8"
 RELEASE_URL="https://github.com/Toto0912/flux-chain/releases/download/v$RELEASE_VERSION"
 set -e
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,7 +9,7 @@ SERVICE_FILE="/etc/systemd/system/gost.service"
 NODE_DOWNLOAD_DIR=""
 
 usage() {
-  echo "FluxChain v1.1.7 节点安装脚本
+  echo "FluxChain v1.1.8 节点安装脚本
 用法: sudo bash install.sh [-a 面板地址 -s 节点密钥] [-b 本地节点文件] [-u]"
   echo "-u 更新节点并保留现有配置；不提供参数时显示菜单。"
 }
@@ -26,10 +26,11 @@ cleanup_node_download() {
 
 download_node_file() {
   local request_timeout="${3:-${NODE_DOWNLOAD_TIMEOUT:-300}}" status=0
-  if [[ ! "$request_timeout" =~ ^[0-9]+$ ]] || ((request_timeout < 10 || request_timeout > 3600)); then
+  if [[ ! "$request_timeout" =~ ^[0-9]{1,6}$ ]] || ((10#$request_timeout < 10 || 10#$request_timeout > 3600)); then
     echo "NODE_DOWNLOAD_TIMEOUT 必须为 10～3600 秒。" >&2
     return 1
   fi
+  request_timeout=$((10#$request_timeout))
   echo "下载：${1##*/}（单次限时 ${request_timeout} 秒，失败最多重试一次）" >&2
   if command -v curl >/dev/null 2>&1; then
     curl --fail --location --show-error --progress-bar \
@@ -93,14 +94,24 @@ find_local_binary() {
   return 1
 }
 
+prepare_node_stage() {
+  install -d -m 0755 "$INSTALL_DIR" || return 1
+  node_stage=$(mktemp -d "$INSTALL_DIR/.node-XXXXXXXX") || return 1
+  trap 'cleanup_node_download; rm -rf -- "$node_stage"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
 stage_binary() {
   echo "准备节点程序；如果需要下载，将显示下载进度。"
   find_local_binary || return 1
   echo "[2/4] 校验节点程序是否可执行..."
-  mkdir -p "$INSTALL_DIR" || return 1
+  install -d -m 0755 "$INSTALL_DIR" || return 1
   # 验证失败时不停止原服务。
-  install -m 755 "$BINARY_FILE" "$INSTALL_DIR/gost.new" || { cleanup_node_download; return 1; }
-  if ! "$INSTALL_DIR/gost.new" -V; then
+  install -m 755 "$BINARY_FILE" "$node_stage/gost.new" || { cleanup_node_download; return 1; }
+  if ! "$node_stage/gost.new" -V; then
+    rm -f -- "$node_stage/gost.new"
     cleanup_node_download
     echo "节点程序校验失败，请确认 CPU 架构及文件是否完整；原有服务未停止。" >&2
     return 1
@@ -112,7 +123,7 @@ stage_binary() {
 }
 
 wait_gost_healthy() {
-  local checks="${NODE_HEALTH_CHECKS:-2}" interval="${NODE_HEALTH_INTERVAL:-1}" i restarts=""
+  local checks="${NODE_HEALTH_CHECKS:-5}" interval="${NODE_HEALTH_INTERVAL:-1}" i restarts=""
   for ((i = 1; i <= checks; i++)); do
     sleep "$interval"
     if ! systemctl is-active --quiet gost; then
@@ -129,7 +140,7 @@ wait_gost_healthy() {
   return 0
 }
 
-install_gost() {
+install_gost() (
   if [[ -z "${SERVER_ADDR:-}" ]]; then
     read -r -p "面板地址（主机:端口 或 https://域名）: " SERVER_ADDR || { echo "未读取到面板地址。" >&2; return 1; }
   fi
@@ -138,20 +149,28 @@ install_gost() {
     printf '\n'
   fi
   [[ -n "$SERVER_ADDR" && -n "$SECRET" ]] || { echo "面板地址和节点密钥不能为空" >&2; return 1; }
-  if [[ "$SERVER_ADDR$SECRET" == *[\"\\]* || "$SERVER_ADDR$SECRET" == *$'\n'* || "$SERVER_ADDR$SECRET" == *$'\r'* ]]; then
+  if [[ "$SERVER_ADDR$SECRET" =~ [[:cntrl:]] ]]; then
     echo "面板地址或密钥包含不支持的字符" >&2; return 1
   fi
+  local node_stage
+  prepare_node_stage || return 1
   stage_binary || return 1
   echo "[3/4] 写入配置并注册 systemd 服务..."
-  systemctl stop gost 2>/dev/null || true
-  mv "$INSTALL_DIR/gost.new" "$INSTALL_DIR/gost"
   umask 077
-  printf '{"addr":"%s","secret":"%s"}\n' "$SERVER_ADDR" "$SECRET" > "$INSTALL_DIR/config.json"
+  local staged_config json_addr json_secret
+  json_addr=${SERVER_ADDR//\\/\\\\}
+  json_addr=${json_addr//\"/\\\"}
+  json_secret=${SECRET//\\/\\\\}
+  json_secret=${json_secret//\"/\\\"}
+  staged_config=$(mktemp "$node_stage/.config-XXXXXX") || return 1
+  printf '{"addr":"%s","secret":"%s"}\n' "$json_addr" "$json_secret" > "$staged_config" || { rm -f -- "$staged_config"; return 1; }
   if [[ ! -f "$INSTALL_DIR/gost.json" ]]; then
-    printf '{"services":[],"chains":[],"authers":[]}\n' > "$INSTALL_DIR/gost.json"
+    printf '{"services":[],"chains":[],"authers":[]}\n' > "$INSTALL_DIR/gost.json" || { rm -f -- "$staged_config"; return 1; }
   fi
-  chmod 600 "$INSTALL_DIR"/*.json
-  cat > "$SERVICE_FILE" <<EOF
+  chmod 600 "$INSTALL_DIR/gost.json" || { rm -f -- "$staged_config"; return 1; }
+  local staged_unit
+  staged_unit=$(mktemp "$node_stage/.unit-XXXXXX") || { rm -f -- "$staged_config"; return 1; }
+  cat > "$staged_unit" <<EOF || { rm -f -- "$staged_unit" "$staged_config"; return 1; }
 [Unit]
 Description=FluxChain Node
 After=network.target
@@ -165,6 +184,11 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 EOF
+  systemctl stop gost 2>/dev/null || { if systemctl is-active --quiet gost; then rm -f -- "$staged_unit" "$staged_config"; return 1; fi; }
+  mv "$node_stage/gost.new" "$INSTALL_DIR/gost" || { rm -f -- "$staged_unit" "$staged_config"; return 1; }
+  mv "$staged_config" "$INSTALL_DIR/config.json" || { rm -f -- "$staged_unit" "$staged_config"; return 1; }
+  install -m 0644 "$staged_unit" "$SERVICE_FILE" || { rm -f "$staged_unit"; return 1; }
+  rm -f "$staged_unit"
   systemctl daemon-reload || return 1
   systemctl enable gost || return 1
   echo "[4/4] 启动节点服务..."
@@ -172,14 +196,13 @@ EOF
     echo "节点服务未能启动，请执行：journalctl -u gost -n 80 --no-pager" >&2
     return 1
   fi
-  if ! command -v tcpkill >/dev/null 2>&1; then
-    echo "提示：未安装可选的 tcpkill；强制断开已有 TCP 连接的能力可能受限，可自行安装 dsniff。"
-  fi
   echo "安装完成，配置目录：$INSTALL_DIR；查看日志：journalctl -u gost -f"
-}
+)
 
-update_gost() {
+update_gost() (
   [[ -s "$INSTALL_DIR/config.json" ]] || { echo "节点尚未安装" >&2; return 1; }
+  local node_stage
+  prepare_node_stage || return 1
   stage_binary || return 1
   echo "[3/4] 备份旧程序并替换节点程序，保留现有配置..."
   local has_backup=0
@@ -194,7 +217,7 @@ update_gost() {
   fi
   systemctl stop gost || { rm -f "$INSTALL_DIR/gost.bak"; return 1; }
   local replaced=0
-  if mv "$INSTALL_DIR/gost.new" "$INSTALL_DIR/gost"; then
+  if mv "$node_stage/gost.new" "$INSTALL_DIR/gost"; then
     replaced=1
     echo "[4/4] 重新启动节点服务并验证健康状态..."
     if systemctl start gost && wait_gost_healthy; then
@@ -236,7 +259,7 @@ update_gost() {
     echo "未找到可回滚的旧版本程序，请执行：journalctl -u gost -n 80 --no-pager" >&2
   fi
   return 1
-}
+)
 
 uninstall_gost() {
   read -r -p "确认删除 gost 服务及 /etc/gost 内的配置吗？(y/N): " confirm

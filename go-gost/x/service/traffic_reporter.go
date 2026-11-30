@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptrace"
 	"sync/atomic"
 	"time"
 
@@ -13,10 +15,23 @@ import (
 	"github.com/go-gost/x/config"
 	"github.com/go-gost/x/internal/util/crypto"
 	"github.com/go-gost/x/internal/util/panelurl"
+	xstats "github.com/go-gost/x/observer/stats"
 	"github.com/go-gost/x/registry"
 )
 
-var httpReportURL string
+type uncertainReport struct{ getConn, wroteHeaders, completedWrites int32 }
+
+func (e *uncertainReport) Error() string { return errReportUnconfirmed.Error() }
+func (e *uncertainReport) Unwrap() error { return errReportUnconfirmed }
+func reportTraceSummary(err error) string {
+	var trace *uncertainReport
+	if !errors.As(err, &trace) {
+		return "trace unavailable"
+	}
+	return fmt.Sprintf("getConn=%d wroteHeaders=%d completedWrites=%d", trace.getConn, trace.wroteHeaders, trace.completedWrites)
+}
+
+var errReportUnconfirmed = errors.New("计费结果待核对")
 var configReportURL string
 var httpPanelEndpoint panelurl.Endpoint
 var httpNodeSecret string
@@ -40,11 +55,9 @@ func SetHTTPReportURL(addr string, secret string) {
 	if err != nil {
 		fmt.Printf("❌ 解析面板地址失败: %v\n", err)
 		httpPanelEndpoint = panelurl.Endpoint{HTTPScheme: "http", WSScheme: "ws", Host: addr}
-		httpReportURL = "http://" + addr + "/flow/upload"
 		configReportURL = "http://" + addr + "/flow/config"
 	} else {
 		httpPanelEndpoint = ep
-		httpReportURL = ep.HTTPURL("/flow/upload", "")
 		configReportURL = ep.HTTPURL("/flow/config", "")
 	}
 
@@ -64,34 +77,18 @@ func buildReportRequest(ctx context.Context, endpointPath string, body []byte, u
 
 // sendTrafficReport 发送流量报告到HTTP接口
 func sendTrafficReport(ctx context.Context, reportItems TrafficReportItem) (bool, error) {
+	return sendTrafficReportWithClient(ctx, reportItems, panelurl.NewHTTPClient(5*time.Second))
+}
+
+func sendTrafficReportWithClient(ctx context.Context, reportItems TrafficReportItem, client *http.Client) (bool, error) {
 	jsonData, err := json.Marshal(reportItems)
 	if err != nil {
 		return false, fmt.Errorf("序列化报告数据失败: %v", err)
 	}
 
-	var requestBody []byte
-
-	// 如果有加密器，则加密数据
-	if httpAESCrypto != nil {
-		encryptedData, err := httpAESCrypto.Encrypt(jsonData)
-		if err != nil {
-			fmt.Printf("⚠️ 加密流量报告失败，发送原始数据: %v\n", err)
-			requestBody = jsonData
-		} else {
-			// 创建加密消息包装器
-			encryptedMessage := map[string]interface{}{
-				"encrypted": true,
-				"data":      encryptedData,
-				"timestamp": time.Now().Unix(),
-			}
-			requestBody, err = json.Marshal(encryptedMessage)
-			if err != nil {
-				fmt.Printf("⚠️ 序列化加密流量报告失败，发送原始数据: %v\n", err)
-				requestBody = jsonData
-			}
-		}
-	} else {
-		requestBody = jsonData
+	requestBody, err := httpAESCrypto.Envelope(jsonData)
+	if err != nil {
+		return false, err
 	}
 
 	req, err := buildReportRequest(ctx, "/flow/upload", requestBody, "GOST-Traffic-Reporter/1.0")
@@ -99,16 +96,38 @@ func sendTrafficReport(ctx context.Context, reportItems TrafficReportItem) (bool
 		return false, fmt.Errorf("创建HTTP请求失败: %s", panelurl.SanitizeError(err, httpNodeSecret))
 	}
 
-	client := panelurl.NewHTTPClient(5 * time.Second)
-
-	resp, err := client.Do(req)
+	var gotConn atomic.Bool
+	var attempts, headers, completed atomic.Int32
+	trace := &httptrace.ClientTrace{
+		GetConn:      func(string) { attempts.Add(1) },
+		GotConn:      func(httptrace.GotConnInfo) { gotConn.Store(true) },
+		WroteHeaders: func() { headers.Add(1) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				completed.Add(1)
+			}
+		},
+	}
+	resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
 	if err != nil {
+		if gotConn.Load() {
+			return false, &uncertainReport{attempts.Load(), headers.Load(), completed.Load()}
+		}
 		return false, fmt.Errorf("发送HTTP请求失败: %s", panelurl.SanitizeError(err, httpNodeSecret))
 	}
 	defer resp.Body.Close()
 
+	if resp.Request.Response != nil && resp.StatusCode != http.StatusOK {
+		return false, &uncertainReport{attempts.Load(), headers.Load(), completed.Load()}
+	}
+	if resp.StatusCode == http.StatusConflict && resp.Header.Get("X-FluxChain-Accounting") == "rolled-back" {
+		return false, errors.New("panel confirmed transaction rollback")
+	}
 	if err := panelurl.ValidateReportResponse(resp.StatusCode, resp.Body); err != nil {
-		return false, err
+		if resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 403 {
+			return false, err
+		}
+		return false, &uncertainReport{attempts.Load(), headers.Load(), completed.Load()}
 	}
 	return true, nil
 }
@@ -125,29 +144,9 @@ func sendConfigReport(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("获取配置数据失败: %v", err)
 	}
 
-	var requestBody []byte
-
-	// 如果有加密器，则加密数据
-	if httpAESCrypto != nil {
-		encryptedData, err := httpAESCrypto.Encrypt(configData)
-		if err != nil {
-			fmt.Printf("⚠️ 加密配置报告失败，发送原始数据: %v\n", err)
-			requestBody = configData
-		} else {
-			// 创建加密消息包装器
-			encryptedMessage := map[string]interface{}{
-				"encrypted": true,
-				"data":      encryptedData,
-				"timestamp": time.Now().Unix(),
-			}
-			requestBody, err = json.Marshal(encryptedMessage)
-			if err != nil {
-				fmt.Printf("⚠️ 序列化加密配置报告失败，发送原始数据: %v\n", err)
-				requestBody = configData
-			}
-		}
-	} else {
-		requestBody = configData
+	requestBody, err := httpAESCrypto.Envelope(configData)
+	if err != nil {
+		return false, err
 	}
 
 	req, err := buildReportRequest(ctx, "/flow/config", requestBody, "Config-Reporter/1.0")
@@ -224,45 +223,52 @@ type getConfigResponse struct {
 
 // getConfigData 获取配置数据（避免循环依赖）
 func getConfigData() ([]byte, error) {
-	config.OnUpdate(func(c *config.Config) error {
-		for _, svc := range c.Services {
-			if svc == nil {
-				continue
+	c := config.Global()
+	for _, svc := range c.Services {
+		if svc == nil {
+			continue
+		}
+		s := registry.ServiceRegistry().Get(svc.Name)
+		ss, ok := s.(serviceStatus)
+		if ok && ss != nil {
+			status := ss.Status()
+			svc.Status = &config.ServiceStatus{
+				CreateTime: status.CreateTime().Unix(),
+				State:      string(status.State()),
 			}
-			s := registry.ServiceRegistry().Get(svc.Name)
-			ss, ok := s.(serviceStatus)
-			if ok && ss != nil {
-				status := ss.Status()
-				svc.Status = &config.ServiceStatus{
-					CreateTime: status.CreateTime().Unix(),
-					State:      string(status.State()),
-				}
-				if st := status.Stats(); st != nil {
-					svc.Status.Stats = &config.ServiceStats{
-						TotalConns:   st.Get(stats.KindTotalConns),
-						CurrentConns: st.Get(stats.KindCurrentConns),
-						TotalErrs:    st.Get(stats.KindTotalErrs),
-						InputBytes:   st.Get(stats.KindInputBytes),
-						OutputBytes:  st.Get(stats.KindOutputBytes),
-					}
-				}
-				for _, ev := range status.Events() {
-					if !ev.Time.IsZero() {
-						svc.Status.Events = append(svc.Status.Events, config.ServiceEvent{
-							Time: ev.Time.Unix(),
-							Msg:  ev.Message,
-						})
-					}
+			svc.Status.Stats = StatusStats(status.Stats())
+			for _, ev := range status.Events() {
+				if !ev.Time.IsZero() {
+					svc.Status.Events = append(svc.Status.Events, config.ServiceEvent{
+						Time: ev.Time.Unix(),
+						Msg:  ev.Message,
+					})
 				}
 			}
 		}
-		return nil
-	})
-
+	}
 	var resp getConfigResponse
-	resp.Config = config.Global()
+	resp.Config = c
 
 	buf := &bytes.Buffer{}
-	resp.Config.Write(buf, "json")
+	if err := resp.Config.Write(buf, "json"); err != nil {
+		return nil, err
+	}
 	return buf.Bytes(), nil
+}
+
+// StatusStats returns the same byte counters for the local API and panel snapshots.
+func StatusStats(st stats.Stats) *config.ServiceStats {
+	if st == nil {
+		return nil
+	}
+	snapshot := &config.ServiceStats{
+		TotalConns: st.Get(stats.KindTotalConns), CurrentConns: st.Get(stats.KindCurrentConns),
+		TotalErrs: st.Get(stats.KindTotalErrs), InputBytes: st.Get(stats.KindInputBytes), OutputBytes: st.Get(stats.KindOutputBytes),
+	}
+	if counters, ok := st.(*xstats.Stats); ok {
+		snapshot.WithheldInput = counters.WithheldInput.Load()
+		snapshot.WithheldOutput = counters.WithheldOutput.Load()
+	}
+	return snapshot
 }

@@ -18,9 +18,11 @@
     <!--按天和大小归档；容量限制针对历史归档，当前文件另计。-->
     <appender name="logFile" class="ch.qos.logback.core.rolling.RollingFileAppender">
         <file>${logDir}/application.log</file>
-        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+        <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
             <FileNamePattern>${FILE_PATH}</FileNamePattern>
-            <maxFileSize>100MB</maxFileSize>
+            <timeBasedFileNamingAndTriggeringPolicy class="com.admin.config.ArchiveDatePolicy">
+                <maxFileSize>100MB</maxFileSize>
+            </timeBasedFileNamingAndTriggeringPolicy>
             <maxHistory>30</maxHistory>
             <totalSizeCap>1GB</totalSizeCap>
             <cleanHistoryOnStart>true</cleanHistoryOnStart>

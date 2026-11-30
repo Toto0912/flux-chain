@@ -50,20 +50,41 @@ class NodeSecretHeaderAuthTest {
     }
 
     @Test
+    void onlyKnownRolledBackTransactionsCanBeRetried() {
+        FlowController controller = new FlowController();
+        var template = mock(org.springframework.transaction.support.TransactionTemplate.class);
+        ReflectionTestUtils.setField(controller, "transactions", template);
+        var deadlock = new org.springframework.dao.CannotAcquireLockException("fixture",
+                new java.sql.SQLException("fixture","40001",1213));
+        when(template.execute(any())).thenThrow(deadlock);
+        var response=controller.uploadFlowData("{}",null,"fixture");
+        assertEquals(409,response.getStatusCodeValue());
+        assertEquals("rolled-back",response.getHeaders().getFirst("X-FluxChain-Accounting"));
+        verify(template,times(2)).execute(any());
+        reset(template);
+        when(template.execute(any())).thenThrow(new org.springframework.dao.DataAccessResourceFailureException("connection lost"));
+        assertThrows(org.springframework.dao.DataAccessResourceFailureException.class,()->controller.uploadFlowData("{}",null,"fixture"));
+        verify(template,times(1)).execute(any());
+    }
+
+    @Test
     void flowControllerAcceptsHeaderSecretAndLegacyQuerySecret() {
         FlowController controller = new FlowController();
+        org.springframework.transaction.PlatformTransactionManager manager = mock(org.springframework.transaction.PlatformTransactionManager.class);
+        when(manager.getTransaction(any())).thenReturn(new org.springframework.transaction.support.SimpleTransactionStatus());
+        ReflectionTestUtils.setField(controller, "transactions", new org.springframework.transaction.support.TransactionTemplate(manager));
         NodeService nodeService = mock(NodeService.class);
         ReflectionTestUtils.setField(controller, "nodeService", nodeService);
 
-        when(nodeService.count(any())).thenReturn(1);
-        assertEquals("ok", controller.uploadFlowData("{\"n\":\"web_api\",\"u\":0,\"d\":0}", null, "header-secret"));
-        assertEquals("ok", controller.uploadFlowData("{\"n\":\"web_api\",\"u\":0,\"d\":0}", "query-secret", null));
-        verify(nodeService, times(2)).count(any());
-
-        assertEquals("ok", controller.uploadFlowData("{\"n\":\"web_api\",\"u\":0,\"d\":0}", null, null));
-        verify(nodeService, times(2)).count(any());
-
-        assertEquals("ok", controller.config("{}", null, null));
-        verify(nodeService, never()).getOne(any());
+        Node node = new Node();
+        node.setId(42L);
+        when(nodeService.getOne(any())).thenReturn(node);
+        String payload = "{\"n\":\"web_api\",\"u\":0,\"d\":0}";
+        assertEquals("ok", controller.uploadFlowData(payload, null, "header-secret").getBody());
+        assertEquals("ok", controller.uploadFlowData(payload, "query-secret", null).getBody());
+        assertEquals(401, controller.uploadFlowData(payload, null, null).getStatusCodeValue());
+        assertEquals(401, controller.config("{}", null, null).getStatusCodeValue());
+        when(nodeService.getOne(any())).thenReturn(null);
+        assertEquals(401, controller.uploadFlowData(payload, null, "obsolete").getStatusCodeValue());
     }
 }

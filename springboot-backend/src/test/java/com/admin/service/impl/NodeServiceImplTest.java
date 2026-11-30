@@ -39,7 +39,7 @@ class NodeServiceImplTest {
         R response = service.getInstallCommand(1L);
         assertEquals(0, response.getCode());
         String command = response.getData().toString();
-        assertTrue(command.startsWith("curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.1.7/install.sh"));
+        assertTrue(command.startsWith("curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.1.8/install.sh"));
         assertTrue(command.contains("-o install.sh && bash ./install.sh -a '"));
         assertTrue(command.contains("-s 'node'\"'\"'s-key'"));
         assertFalse(command.contains("bqlpfy"));
@@ -77,6 +77,9 @@ class NodeServiceImplTest {
         nodes = mock(NodeMapper.class);
         tunnels = mock(TunnelMapper.class);
         chains = mock(ForwardChainMapper.class);
+        var intents=mock(com.admin.service.ForwardIntentService.class);
+        when(intents.pendingForNode(anyLong())).thenReturn(null);
+        ReflectionTestUtils.setField(service,"intents",intents);
         ReflectionTestUtils.setField(service, "baseMapper", nodes);
         ReflectionTestUtils.setField(service, "tunnelMapper", tunnels);
         ReflectionTestUtils.setField(service, "forwardChainMapper", chains);

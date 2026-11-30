@@ -1,7 +1,8 @@
 package com.admin.config;
 
 
-import com.admin.common.utils.IpUtils;
+import com.admin.common.utils.AccountAccess;
+import com.admin.entity.User;
 import com.admin.common.utils.JwtUtil;
 import com.admin.entity.Node;
 import com.admin.service.NodeService;
@@ -26,6 +27,9 @@ public class WebSocketInterceptor extends HttpSessionHandshakeInterceptor {
 
     @Resource
     NodeService nodeService;
+
+    @Resource
+    AccountAccess accounts;
 
     @Override
     public void afterHandshake(ServerHttpRequest request, ServerHttpResponse response, WebSocketHandler wsHandler, Exception ex) {
@@ -54,9 +58,19 @@ public class WebSocketInterceptor extends HttpSessionHandshakeInterceptor {
                 log.info("节点验证失败：未找到匹配的secret");
                 return false;
             }
+            for (String flag : new String[]{http, tls, socks}) {
+                if (flag != null && !"0".equals(flag) && !"1".equals(flag)) return false;
+            }
             attributes.put("id", node.getId());
             attributes.put("nodeSecret", secret);
-            attributes.put("nodeVersion", version);
+            if ("1".equals(serverHttpRequest.getServletRequest().getParameter("encryptedCommands"))) {
+                attributes.put("encryptedCommands", true);
+                response.getHeaders().set("X-FluxChain-Encrypted", "1");
+            }
+            if (version != null) attributes.put("nodeVersion", version);
+            attributes.put("registeredLimiter", "1".equals(serverHttpRequest.getServletRequest().getParameter("registeredLimiter")));
+            attributes.put("pausedIngress", "1".equals(serverHttpRequest.getServletRequest().getParameter("pausedIngress")));
+            attributes.put("pauseReceipts","1".equals(serverHttpRequest.getServletRequest().getParameter("pauseReceipts")));
             attributes.put("udpStunProbe", "1".equals(serverHttpRequest.getServletRequest().getParameter("udpStunProbe")));
             attributes.put("udpEchoProbe", "1".equals(serverHttpRequest.getServletRequest().getParameter("udpEchoProbe")));
             attributes.put("forwardUdpStun", "1".equals(serverHttpRequest.getServletRequest().getParameter("forwardUdpStun")));
@@ -64,15 +78,18 @@ public class WebSocketInterceptor extends HttpSessionHandshakeInterceptor {
             attributes.put("udpEchoAuth", "1".equals(serverHttpRequest.getServletRequest().getParameter("udpEchoAuth")));
             attributes.put("forwardEgressStun", "1".equals(serverHttpRequest.getServletRequest().getParameter("forwardEgressStun")));
             attributes.put("forwardTargetHealth", "1".equals(serverHttpRequest.getServletRequest().getParameter("forwardTargetHealth")));
-            attributes.put("http",http);
-            attributes.put("tls",tls);
-            attributes.put("socks",socks);
+            if (http != null) attributes.put("http", http);
+            if (tls != null) attributes.put("tls", tls);
+            if (socks != null) attributes.put("socks", socks);
             log.info("节点 {} 通过验证，版本: {}", node.getId(), version);
             // 不在这里更新状态，等到连接建立后再统一更新
-        }else {
-            boolean b = JwtUtil.validateToken(secret);
-            if (!b) return false;
-            attributes.put("id", JwtUtil.getUserIdFromToken(secret));
+        } else if ("0".equals(type)) {
+            User user = accounts.authenticate(querySecret);
+            if (user == null || !Objects.equals(user.getRoleId(), 0)) return false;
+            attributes.put("id", user.getId());
+            attributes.put("monitorToken", querySecret);
+        } else {
+            return false;
         }
         attributes.put("type", type);
         return true;

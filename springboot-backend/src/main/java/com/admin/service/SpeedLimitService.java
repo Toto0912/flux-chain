@@ -15,6 +15,7 @@ import com.baomidou.mybatisplus.extension.service.IService;
  * @since 2025-06-04
  */
 public interface SpeedLimitService extends IService<SpeedLimit> {
+    void removeStaleDefinition(long nodeId,long id);
 
     /**
      * 创建限速规则

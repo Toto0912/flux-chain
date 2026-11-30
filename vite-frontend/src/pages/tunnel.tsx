@@ -13,6 +13,7 @@ import toast from 'react-hot-toast';
 
 import { 
   createTunnel, 
+  retryTunnelListeners,
   getTunnelList, 
   updateTunnel, 
   deleteTunnel,
@@ -21,6 +22,7 @@ import {
 } from "@/api";
 
 interface Tunnel {
+  syncGeneration?: string;
   id: number;
   name: string;
   type: number; // 1: 端口转发, 2: 隧道转发
@@ -55,7 +57,7 @@ interface TunnelForm {
   udpListenAddr: string;
   interfaceName?: string;
   flow: number;
-  trafficRatio: number;
+  trafficRatio: string | number;
   status: number;
 }
 
@@ -165,8 +167,8 @@ export default function TunnelPage() {
       newErrors.udpListenAddr = '请输入UDP监听地址';
     }
     
-    if (form.trafficRatio < 0.0 || form.trafficRatio > 100.0) {
-      newErrors.trafficRatio = '流量倍率必须在0.0-100.0之间';
+    if (String(form.trafficRatio).trim() === '' || !Number.isFinite(Number(form.trafficRatio)) || !Number.isInteger(Number(form.trafficRatio) * 10) || Number(form.trafficRatio) < 0.1 || Number(form.trafficRatio) > 100) {
+      newErrors.trafficRatio = '流量倍率须为 0.1 至 100.0，最多一位小数';
     }
     
     // 隧道转发时的验证
@@ -271,7 +273,7 @@ export default function TunnelPage() {
     
     setSubmitLoading(true);
     try {
-      const data = { ...form };
+      const data = { ...form, trafficRatio: Number(form.trafficRatio) };
       
       const response = isEdit 
         ? await updateTunnel(data)
@@ -283,6 +285,7 @@ export default function TunnelPage() {
         loadData();
       } else {
         toast.error(response.msg || (isEdit ? '更新失败' : '创建失败'));
+        if (response.code === 1) { setModalOpen(false); await loadData(); }
       }
     } catch (error) {
       console.error('提交失败:', error);
@@ -455,6 +458,11 @@ export default function TunnelPage() {
                   <CardHeader className="pb-2">
                     <div className="flex justify-between items-start w-full">
                       <div className="flex-1 min-w-0">
+                        {tunnel.syncGeneration && <Button size="sm" onPress={async () => {
+                          const reply = await retryTunnelListeners(tunnel.id,tunnel.syncGeneration!);
+                          if (reply.code === 0) toast.success("监听配置已同步"); else toast.error(reply.msg);
+                          await loadData();
+                        }}>重试待同步监听</Button>}
                         <h3 className="font-semibold text-foreground truncate text-sm">{tunnel.name}</h3>
                         <div className="flex items-center gap-1.5 mt-1">
                           <Chip 
@@ -674,10 +682,11 @@ export default function TunnelPage() {
                         label="流量倍率"
                         placeholder="请输入流量倍率"
                         type="number"
+                        min={0.1} max={100} step={0.1}
                         value={form.trafficRatio.toString()}
                         onChange={(e) => setForm(prev => ({ 
                           ...prev, 
-                          trafficRatio: parseFloat(e.target.value) || 0
+                          trafficRatio: e.target.value
                         }))}
                         isInvalid={!!errors.trafficRatio}
                         errorMessage={errors.trafficRatio}
@@ -892,7 +901,7 @@ export default function TunnelPage() {
                   <h2 className="text-xl font-bold">确认删除</h2>
                 </ModalHeader>
                 <ModalBody>
-                  <p>确定要删除隧道 <strong>"{tunnelToDelete?.name}"</strong> 吗？</p>
+                  <p>确定要删除隧道 <strong>“{tunnelToDelete?.name}”</strong> 吗？</p>
                   <p className="text-small text-default-500">此操作不可恢复，请谨慎操作。</p>
                 </ModalBody>
                 <ModalFooter>

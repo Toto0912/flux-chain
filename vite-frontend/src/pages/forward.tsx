@@ -1,3 +1,6 @@
+import { isAdmin } from "@/utils/auth";
+import { writeClipboard } from '@/utils/clipboard';
+import { normalizeTarget, validTarget } from '@/utils/fields';
 import { useState, useEffect, useRef } from "react";
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
@@ -38,6 +41,8 @@ import {
   updateForward, 
   deleteForward,
   forceDeleteForward,
+  detachedForwards,
+  retireForwardNode,
   userTunnel, 
   pauseForwardService,
   resumeForwardService,
@@ -56,6 +61,9 @@ interface Forward {
   tunnelName: string;
   inIp: string;
   inPort: number;
+  pendingReason?: string;
+  operationType?: string;
+  recoveryEligible?: boolean;
   remoteAddr: string;
   interfaceName?: string;
   strategy: string;
@@ -139,8 +147,40 @@ interface TunnelGroup {
   forwards: Forward[];
 }
 
+// 可拖拽的转发卡片组件
+const SortableForwardCard = ({ forward, render }: { forward: Forward, render: (f: Forward, listeners?: any) => React.ReactNode }) => {
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({ id: forward.id });
+
+  const style = {
+    transform: transform ? CSS.Transform.toString(transform) : undefined,
+    transition: transition || undefined,
+    opacity: isDragging ? 0.5 : 1,
+  };
+
+  return (
+    <div ref={setNodeRef} style={style} {...attributes}>
+      {render(forward, listeners)}
+    </div>
+  );
+};
+
 export default function ForwardPage() {
   const [loading, setLoading] = useState(true);
+  const [cleanupRows,setCleanupRows] = useState<{id:number; retirableNodes:number[]}[] | null>(null);
+  const loadCleanup = async (after=0) => {
+    const res = await detachedForwards(after);
+    if (res.code !== 0) { toast.error(res.msg || '读取清理进度失败'); return; }
+    setCleanupRows(previous => after ? [...(previous||[]),...(res.data||[])] : res.data||[]);
+  };
+  const latestListRequest = useRef(0);
+  const [pendingDeletes, setPendingDeletes] = useState<number[]>([]);
   const [forwards, setForwards] = useState<Forward[]>([]);
   const [tunnels, setTunnels] = useState<Tunnel[]>([]);
   
@@ -181,6 +221,8 @@ export default function ForwardPage() {
   const [submitLoading, setSubmitLoading] = useState(false);
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [diagnosisLoading, setDiagnosisLoading] = useState(false);
+  const orderKey = 'forward-order:' + JwtUtil.getUserIdFromToken();
+  const savingOrder = useRef(false);
   const latestDiagnosis = useRef(0);
   const [forwardToDelete, setForwardToDelete] = useState<Forward | null>(null);
   const [currentDiagnosisForward, setCurrentDiagnosisForward] = useState<Forward | null>(null);
@@ -246,20 +288,20 @@ export default function ForwardPage() {
         
         if (hasDbOrdering) {
           // 使用数据库中的排序信息
-          const dbOrder = userForwards
-            .sort((a: Forward, b: Forward) => (a.inx ?? 0) - (b.inx ?? 0))
+          const dbOrder = [...userForwards]
+            .sort((a: Forward, b: Forward) => (a.inx ?? 0) - (b.inx ?? 0) || a.id - b.id)
             .map((f: Forward) => f.id);
           setForwardOrder(dbOrder);
           
           // 同步到localStorage
           try {
-            localStorage.setItem('forward-order', JSON.stringify(dbOrder));
+            if (JwtUtil.getUserIdFromToken() !== null) localStorage.setItem(orderKey, JSON.stringify(dbOrder));
           } catch (error) {
             console.warn('无法保存排序到localStorage:', error);
           }
         } else {
           // 使用本地存储的顺序
-          const savedOrder = localStorage.getItem('forward-order');
+          const savedOrder = (JwtUtil.getUserIdFromToken() !== null ? localStorage.getItem(orderKey) : null);
           if (savedOrder) {
             try {
               const orderIds = JSON.parse(savedOrder);
@@ -287,6 +329,7 @@ export default function ForwardPage() {
 
   // 加载所有数据
   const loadData = async (lod = true) => {
+    const request = ++latestListRequest.current;
     setLoading(lod);
     try {
       const [forwardsRes, tunnelsRes] = await Promise.all([
@@ -294,12 +337,16 @@ export default function ForwardPage() {
         userTunnel()
       ]);
       
+      if (request !== latestListRequest.current) return;
       if (forwardsRes.code === 0) {
         const forwardsData = forwardsRes.data?.map((forward: any) => ({
           ...forward,
           serviceRunning: forward.status === 1
         })) || [];
         setForwards(forwardsData);
+        setPendingDeletes(ids => forwardsData.filter((rule: Forward) =>
+          (rule.status === -3 || rule.status === -2) && (rule.operationType === 'remove' || ids.includes(rule.id)))
+          .map((rule: Forward) => rule.id));
         
         // 初始化拖拽排序顺序
         if (viewMode === 'direct') {
@@ -315,20 +362,20 @@ export default function ForwardPage() {
           
           if (hasDbOrdering) {
             // 使用数据库中的排序信息
-            const dbOrder = userForwards
-              .sort((a: Forward, b: Forward) => (a.inx ?? 0) - (b.inx ?? 0))
+            const dbOrder = [...userForwards]
+              .sort((a: Forward, b: Forward) => (a.inx ?? 0) - (b.inx ?? 0) || a.id - b.id)
               .map((f: Forward) => f.id);
             setForwardOrder(dbOrder);
             
             // 同步到localStorage
             try {
-              localStorage.setItem('forward-order', JSON.stringify(dbOrder));
+              if (JwtUtil.getUserIdFromToken() !== null) localStorage.setItem(orderKey, JSON.stringify(dbOrder));
             } catch (error) {
               console.warn('无法保存排序到localStorage:', error);
             }
           } else {
             // 使用本地存储的顺序
-            const savedOrder = localStorage.getItem('forward-order');
+            const savedOrder = (JwtUtil.getUserIdFromToken() !== null ? localStorage.getItem(orderKey) : null);
             if (savedOrder) {
               try {
                 const orderIds = JSON.parse(savedOrder);
@@ -361,10 +408,11 @@ export default function ForwardPage() {
         console.warn('获取隧道列表失败:', tunnelsRes.msg);
       }
     } catch (error) {
+      if (request !== latestListRequest.current) return;
       console.error('加载数据失败:', error);
       toast.error('加载数据失败');
     } finally {
-      setLoading(false);
+      if (request === latestListRequest.current) setLoading(false);
     }
   };
 
@@ -431,13 +479,9 @@ export default function ForwardPage() {
     } else {
       // 验证地址格式
       const addresses = form.remoteAddr.split('\n').map(addr => addr.trim()).filter(addr => addr);
-      const ipv4Pattern = /^(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?):\d+$/;
-      const ipv6FullPattern = /^\[((([0-9a-fA-F]{1,4}:){7}([0-9a-fA-F]{1,4}|:))|(([0-9a-fA-F]{1,4}:){6}(:[0-9a-fA-F]{1,4}|((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})|:))|(([0-9a-fA-F]{1,4}:){5}(((:[0-9a-fA-F]{1,4}){1,2})|:((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})|:))|(([0-9a-fA-F]{1,4}:){4}(((:[0-9a-fA-F]{1,4}){1,3})|((:[0-9a-fA-F]{1,4})?:((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:))|(([0-9a-fA-F]{1,4}:){3}(((:[0-9a-fA-F]{1,4}){1,4})|((:[0-9a-fA-F]{1,4}){0,2}:((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:))|(([0-9a-fA-F]{1,4}:){2}(((:[0-9a-fA-F]{1,4}){1,5})|((:[0-9a-fA-F]{1,4}){0,3}:((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:))|(([0-9a-fA-F]{1,4}:){1}(((:[0-9a-fA-F]{1,4}){1,6})|((:[0-9a-fA-F]{1,4}){0,4}:((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:))|(:(((:[0-9a-fA-F]{1,4}){1,7})|((:[0-9a-fA-F]{1,4}){0,5}:((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:)))\]:\d+$/;
-      const domainPattern = /^[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*:\d+$/;
-      
       for (let i = 0; i < addresses.length; i++) {
         const addr = addresses[i];
-        if (!ipv4Pattern.test(addr) && !ipv6FullPattern.test(addr) && !domainPattern.test(addr)) {
+        if (!validTarget(addr)) {
           newErrors.remoteAddr = `第${i + 1}行地址格式错误`;
           break;
         }
@@ -462,8 +506,8 @@ export default function ForwardPage() {
     if (healthEnabled && form.targetHealth?.udpMode === "echo_fixed" && form.targetHealth.udpEchoPort != null) {
       const p = form.targetHealth.udpEchoPort;
       if (!Number.isInteger(p) || p < 1 || p > 65535) {
-        toast.error('UDP 回显端口必须为1-65535之间的整数');
-        return false;
+        newErrors.udpEchoPort = 'UDP 回显端口必须为1-65535之间的整数';
+        toast.error(newErrors.udpEchoPort);
       }
     }
     
@@ -516,6 +560,18 @@ export default function ForwardPage() {
     setDeleteModalOpen(true);
   };
 
+  useEffect(() => {
+    if (!pendingDeletes.length) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      await loadData(false);
+      if (!stopped) timer = setTimeout(poll, 2000);
+    };
+    timer = setTimeout(poll, 2000);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [pendingDeletes.length, viewMode]);
+
   // 确认删除转发
   const confirmDelete = async () => {
     if (!forwardToDelete) return;
@@ -527,13 +583,23 @@ export default function ForwardPage() {
         toast.success('删除成功');
         setDeleteModalOpen(false);
         loadData();
+      } else if (res.code === 202) {
+        toast.success(res.msg || '删除已受理，等待节点确认');
+        setDeleteModalOpen(false);
+        setPendingDeletes(ids => Array.from(new Set([...ids, forwardToDelete.id])));
+        await loadData(false);
       } else {
-        // 删除失败，询问是否强制删除
-        const confirmed = window.confirm(`常规删除失败：${res.msg || '删除失败'}\n\n是否需要强制删除？\n\n⚠️ 注意：强制删除不会去验证节点端是否已经删除对应的转发服务。`);
+        // 只有后端明确标记的拒绝才提供管理员强删。
+        if (!isAdmin()) { toast.error((res.msg || '常规删除失败') + '。请等待同步，或联系管理员。'); return; }
+        if (res.data?.forceEligible !== true) {
+          toast.error(res.msg || '删除失败');
+          return;
+        }
+        const confirmed = window.confirm(`常规删除失败：${res.msg || '删除失败'}\n\n是否需要强制删除？\n\n⚠️ 注意：规则会从列表移除，面板将继续清理尚未确认的节点资源。`);
         if (confirmed) {
           const forceRes = await forceDeleteForward(forwardToDelete.id);
           if (forceRes.code === 0) {
-            toast.success('强制删除成功');
+            toast.success(typeof forceRes.data === 'string' ? forceRes.data : '规则已移除');
             setDeleteModalOpen(false);
             loadData();
           } else {
@@ -565,7 +631,8 @@ export default function ForwardPage() {
       const processedRemoteAddr = form.remoteAddr
         .split('\n')
         .map(addr => addr.trim())
-        .filter(addr => addr)
+        .filter(Boolean)
+        .map(normalizeTarget)
         .join(',');
 
       const addressCount = processedRemoteAddr.split(',').length;
@@ -837,7 +904,7 @@ export default function ForwardPage() {
   // 复制到剪贴板
   const copyToClipboard = async (text: string, label: string = '内容') => {
     try {
-      await navigator.clipboard.writeText(text);
+      await writeClipboard(text);
       toast.success(`已复制${label}`);
     } catch (error) {
       toast.error('复制失败');
@@ -908,7 +975,7 @@ export default function ForwardPage() {
       
       // 格式化导出数据：remoteAddr|name|inPort
       const exportLines = forwardsToExport.map(forward => {
-        return `${forward.remoteAddr}|${forward.name}|${forward.inPort}`;
+        return JSON.stringify([forward.remoteAddr, forward.name, String(forward.inPort)]);
       });
       
       const exportText = exportLines.join('\n');
@@ -954,13 +1021,17 @@ export default function ForwardPage() {
       
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i].trim();
-        const parts = line.split('|');
+        let parts: string[] = [];
+        try {
+          const fields = line.startsWith('["') ? JSON.parse(line) : line.split('|');
+          if (Array.isArray(fields) && [2, 3].includes(fields.length) && fields.every(field => typeof field === 'string')) parts = fields;
+        } catch { /* The row-level format error is reported below. */ }
         
         if (parts.length < 2) {
           setImportResults(prev => [{
             line,
             success: false,
-            message: '格式错误：需要至少包含目标地址和转发名称'
+            message: '格式错误：请使用导出的 JSON 行，或目标|名称|可选端口'
           }, ...prev]);
           continue;
         }
@@ -978,8 +1049,7 @@ export default function ForwardPage() {
 
         // 验证远程地址格式 - 支持单个地址或多个地址用逗号分隔
         const addresses = remoteAddr.trim().split(',');
-        const addressPattern = /^[^:]+:\d+$/;
-        const isValidFormat = addresses.every(addr => addressPattern.test(addr.trim()));
+        const isValidFormat = addresses.every(validTarget);
         
         if (!isValidFormat) {
           setImportResults(prev => [{
@@ -995,7 +1065,7 @@ export default function ForwardPage() {
           let portNumber: number | null = null;
           if (inPort && inPort.trim()) {
             const port = parseInt(inPort.trim());
-            if (isNaN(port) || port < 1 || port > 65535) {
+            if (!/^\d+$/.test(inPort.trim()) || port < 1 || port > 65535) {
               setImportResults(prev => [{
                 line,
                 success: false,
@@ -1011,7 +1081,7 @@ export default function ForwardPage() {
             name: name.trim(),
             tunnelId: selectedTunnelForImport, // 使用用户选择的隧道
             inPort: portNumber, // 使用指定端口或自动分配
-            remoteAddr: remoteAddr.trim(),
+            remoteAddr: addresses.map(normalizeTarget).join(','),
             strategy: 'fifo'
           });
 
@@ -1058,6 +1128,10 @@ export default function ForwardPage() {
         return { color: 'success', text: '正常' };
       case 0:
         return { color: 'warning', text: '暂停' };
+      case -3:
+        return { color: 'warning', text: '部署同步中' };
+      case -2:
+        return { color: 'warning', text: '暂停待同步' };
       case -1:
         return { color: 'danger', text: '异常' };
       default:
@@ -1107,39 +1181,19 @@ export default function ForwardPage() {
     
     if (oldIndex !== -1 && newIndex !== -1 && oldIndex !== newIndex) {
       const newOrder = arrayMove(forwardOrder, oldIndex, newIndex);
+      if (savingOrder.current) return;
+      savingOrder.current = true;
+      const oldOrder = [...forwardOrder];
       setForwardOrder(newOrder);
-      
-      // 保存到localStorage
       try {
-        localStorage.setItem('forward-order', JSON.stringify(newOrder));
-      } catch (error) {
-        console.warn('无法保存排序到localStorage:', error);
-      }
-      
-      // 持久化到数据库
-      try {
-        const forwardsToUpdate = newOrder.map((id, index) => ({
-          id,
-          inx: index
-        }));
-        
-        const response = await updateForwardOrder({ forwards: forwardsToUpdate });
-        if (response.code === 0) {
-          // 更新本地数据中的 inx 字段
-          setForwards(prev => prev.map(forward => {
-            const updatedForward = forwardsToUpdate.find(f => f.id === forward.id);
-            if (updatedForward) {
-              return { ...forward, inx: updatedForward.inx };
-            }
-            return forward;
-          }));
-        } else {
-          toast.error('保存排序失败：' + (response.msg || '未知错误'));
-        }
-      } catch (error) {
-        console.error('保存排序到数据库失败:', error);
-        toast.error('保存排序失败，请重试');
-      }
+        const response = await updateForwardOrder({ forwards: newOrder.map((id, inx) => ({ id, inx })) });
+        if (response.code !== 0) throw new Error(response.msg);
+        setForwards(prev => prev.map(f => newOrder.includes(f.id) ? { ...f, inx: newOrder.indexOf(f.id) } : f));
+        try { if (JwtUtil.getUserIdFromToken() !== null) localStorage.setItem(orderKey, JSON.stringify(newOrder)); } catch {}
+      } catch {
+        setForwardOrder(oldOrder);
+        toast.error('保存排序失败，已恢复原顺序');
+      } finally { savingOrder.current = false; }
     }
   };
 
@@ -1176,11 +1230,11 @@ export default function ForwardPage() {
     const sortedForwards = [...filteredForwards].sort((a, b) => {
       const aInx = a.inx ?? 0;
       const bInx = b.inx ?? 0;
-      return aInx - bInx;
+      return aInx - bInx || a.id - b.id;
     });
     
     // 如果数据库中没有排序信息，则使用本地存储的顺序
-    if (forwardOrder && forwardOrder.length > 0 && sortedForwards.every(f => f.inx === undefined || f.inx === 0)) {
+    if (viewMode === 'direct' && forwardOrder.length > 0) {
       const forwardMap = new Map(filteredForwards.map(f => [f.id, f]));
       const localSortedForwards: Forward[] = [];
       
@@ -1192,7 +1246,7 @@ export default function ForwardPage() {
       });
       
       // 添加不在排序列表中的转发（新添加的）
-      filteredForwards.forEach(forward => {
+      sortedForwards.forEach(forward => {
         if (!forwardOrder.includes(forward.id)) {
           localSortedForwards.push(forward);
         }
@@ -1204,38 +1258,10 @@ export default function ForwardPage() {
     return sortedForwards;
   };
 
-  // 可拖拽的转发卡片组件
-  const SortableForwardCard = ({ forward }: { forward: Forward }) => {
-    // 确保 forward 对象有效
-    if (!forward || !forward.id) {
-      return null;
-    }
-
-    const {
-      attributes,
-      listeners,
-      setNodeRef,
-      transform,
-      transition,
-      isDragging,
-    } = useSortable({ id: forward.id });
-
-    const style = {
-      transform: transform ? CSS.Transform.toString(transform) : undefined,
-      transition: transition || undefined,
-      opacity: isDragging ? 0.5 : 1,
-    };
-
-    return (
-      <div ref={setNodeRef} style={style} {...attributes}>
-        {renderForwardCard(forward, listeners)}
-      </div>
-    );
-  };
-
   // 渲染转发卡片
   const renderForwardCard = (forward: Forward, listeners?: any) => {
     const statusDisplay = getStatusDisplay(forward.status);
+    if (forward.status === -3 && pendingDeletes.includes(forward.id)) statusDisplay.text = "删除待确认";
     const strategyDisplay = getStrategyDisplay(forward.strategy);
     const healthEnabled = forward.targetHealth?.enabled;
     
@@ -1243,6 +1269,7 @@ export default function ForwardPage() {
       <Card key={forward.id} className="group shadow-sm border border-divider hover:shadow-md transition-shadow duration-200">
         <CardHeader className="pb-2">
           <div className="flex justify-between items-start w-full">
+
             <div className="flex-1 min-w-0">
               <h3 className="font-semibold text-foreground truncate text-sm">{forward.name}</h3>
               <p className="text-xs text-default-500 truncate">{forward.tunnelName}</p>
@@ -1271,6 +1298,7 @@ export default function ForwardPage() {
                 isDisabled={forward.status !== 1 && forward.status !== 0}
               />
               <Chip 
+                title={forward.pendingReason ?? statusDisplay.text}
                 color={statusDisplay.color as any} 
                 variant="flat" 
                 size="sm"
@@ -1278,6 +1306,12 @@ export default function ForwardPage() {
               >
                 {statusDisplay.text}
               </Chip>
+              {forward.recoveryEligible && isAdmin() && <Button size="sm" onPress={async () => {
+                if (!window.confirm("移除面板记录并保留未确认节点的后台清理任务？")) return;
+                const response = await forceDeleteForward(forward.id);
+                if (response.code === 0) await loadData(false); else toast.error(response.msg || "恢复操作失败");
+              }}>处理待删除规则</Button>}
+              {forward.pendingReason && <span className="text-xs text-warning-600">{forward.pendingReason}</span>}
             </div>
           </div>
         </CardHeader>
@@ -1286,49 +1320,49 @@ export default function ForwardPage() {
           <div className="space-y-2">
             {/* 地址信息 */}
             <div className="space-y-1">
-              <div 
-                className={`cursor-pointer px-2 py-1 bg-default-50 dark:bg-default-100/50 rounded border border-default-200 dark:border-default-300 transition-colors duration-200 ${
+              <button type="button"
+                className={`block w-full text-left cursor-pointer px-2 py-1 bg-default-50 dark:bg-default-100/50 rounded border border-default-200 dark:border-default-300 transition-colors duration-200 ${
                   hasMultipleAddresses(forward.inIp) ? 'hover:bg-default-100 dark:hover:bg-default-200/50' : ''
                 }`}
                 onClick={() => showAddressModal(forward.inIp, forward.inPort, '入口端口')}
                 title={formatInAddress(forward.inIp, forward.inPort)}
               >
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                <span className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 min-w-0 flex-1">
                     <span className="text-xs font-medium text-default-600 flex-shrink-0">入口:</span>
                     <code className="text-xs font-mono text-foreground truncate min-w-0">
                       {formatInAddress(forward.inIp, forward.inPort)}
                     </code>
-                  </div>
+                  </span>
                   {hasMultipleAddresses(forward.inIp) && (
                     <svg className="w-3 h-3 text-default-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
                     </svg>
                   )}
-                </div>
-              </div>
+                </span>
+              </button>
               
-              <div 
-                className={`cursor-pointer px-2 py-1 bg-default-50 dark:bg-default-100/50 rounded border border-default-200 dark:border-default-300 transition-colors duration-200 ${
+              <button type="button"
+                className={`block w-full text-left cursor-pointer px-2 py-1 bg-default-50 dark:bg-default-100/50 rounded border border-default-200 dark:border-default-300 transition-colors duration-200 ${
                   hasMultipleAddresses(forward.remoteAddr) ? 'hover:bg-default-100 dark:hover:bg-default-200/50' : ''
                 }`}
                 onClick={() => showAddressModal(forward.remoteAddr, null, '目标地址')}
                 title={formatRemoteAddress(forward.remoteAddr)}
               >
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                <span className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 min-w-0 flex-1">
                     <span className="text-xs font-medium text-default-600 flex-shrink-0">目标:</span>
                     <code className="text-xs font-mono text-foreground truncate min-w-0">
                       {formatRemoteAddress(forward.remoteAddr)}
                     </code>
-                  </div>
+                  </span>
                   {hasMultipleAddresses(forward.remoteAddr) && (
                     <svg className="w-3 h-3 text-default-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
                     </svg>
                   )}
-                </div>
-              </div>
+                </span>
+              </button>
             </div>
 
             {/* 统计信息 */}
@@ -1353,6 +1387,7 @@ export default function ForwardPage() {
               size="sm"
               variant="flat"
               color="primary"
+              isDisabled={forward.status !== 1 && forward.status !== -1}
               onPress={() => handleEdit(forward)}
               className="flex-1 min-h-8"
               startContent={
@@ -1361,7 +1396,7 @@ export default function ForwardPage() {
                 </svg>
               }
             >
-              编辑
+              {forward.status === -1 ? '修复并重新部署' : '编辑'}
             </Button>
             <Button
               size="sm"
@@ -1420,6 +1455,18 @@ export default function ForwardPage() {
   return (
     
       <div className="px-3 lg:px-6 py-8">
+      {isAdmin() && <section>
+        <Button size="sm" variant="flat" onPress={() => cleanupRows ? setCleanupRows(null) : loadCleanup()}>节点清理记录</Button>
+        {cleanupRows && <div>
+          {cleanupRows.length===0 && <p>当前没有遗留清理记录</p>}
+          {cleanupRows.map(row=><div key={row.id}>规则 {row.id} · 等待节点清理 {(row.retirableNodes||[]).map(node=><Button key={node} size="sm" onPress={async()=>{
+            if (!window.confirm(`仅在节点 ${node} 已永久退役且已清除其旧配置后确认。继续？`)) return;
+            const res=await retireForwardNode(row.id,node);
+            if(res.code!==0) toast.error(res.msg); await loadCleanup();
+          }}>确认节点 {node} 退役</Button>)}</div>)}
+          {cleanupRows.length>0 && cleanupRows.length%100===0 && <Button size="sm" onPress={()=>loadCleanup(cleanupRows[cleanupRows.length-1].id)}>读取更多</Button>}
+        </div>}
+      </section>}
         {/* 页面头部 */}
         <div className="flex items-center justify-between mb-6">
           <div className="flex-1">
@@ -1569,7 +1616,7 @@ export default function ForwardPage() {
           )
         ) : (
           /* 直接显示模式 */
-          forwards.length > 0 ? (
+          getSortedForwards().length > 0 ? (
             <DndContext
               sensors={sensors}
               collisionDetection={closestCenter}
@@ -1581,9 +1628,9 @@ export default function ForwardPage() {
                 strategy={rectSortingStrategy}
               >
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
-                  {getSortedForwards().map((forward) => (
+                  {getSortedForwards().filter(f => f?.id > 0).map((forward) => (
                     forward && forward.id ? (
-                      <SortableForwardCard key={forward.id} forward={forward} />
+                      <SortableForwardCard key={forward.id} forward={forward} render={renderForwardCard} />
                     ) : null
                   ))}
                 </div>
@@ -1802,7 +1849,7 @@ export default function ForwardPage() {
                 </ModalHeader>
                 <ModalBody>
                   <p className="text-default-600">
-                    确定要删除转发 <span className="font-semibold text-foreground">"{forwardToDelete?.name}"</span> 吗？
+                    确定要删除转发 <span className="font-semibold text-foreground">“{forwardToDelete?.name}”</span> 吗？
                   </p>
                   <p className="text-small text-default-500 mt-2">
                     此操作无法撤销，删除后该转发将永久消失。
@@ -1873,7 +1920,7 @@ export default function ForwardPage() {
             <ModalHeader className="flex flex-col gap-1">
               <h2 className="text-xl font-bold">导出转发数据</h2>
               <p className="text-small text-default-500">
-                格式：目标地址|转发名称|入口端口
+                每行一个 JSON 数组，依次为目标地址、名称和入口端口
               </p>
             </ModalHeader>
             <ModalBody className="pb-6">
@@ -1996,7 +2043,7 @@ export default function ForwardPage() {
             <ModalHeader className="flex flex-col gap-1">
               <h2 className="text-xl font-bold">导入转发数据</h2>
               <p className="text-small text-default-500">
-                格式：目标地址|转发名称|入口端口，每行一个，入口端口留空将自动分配可用端口
+                每行粘贴一条导出记录；兼容旧格式 目标地址|名称|入口端口，省略端口可自动分配。
               </p>
               <p className="text-small text-default-400">
                 目标地址支持单个地址(如：example.com:8080)或多个地址用逗号分隔(如：3.3.3.3:3,4.4.4.4:4)

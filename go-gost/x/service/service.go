@@ -2,17 +2,17 @@ package service
 
 import (
 	"bufio"
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"math/rand"
 	"net"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-gost/core/admission"
@@ -46,37 +46,22 @@ type options struct {
 	targetHealth   *forwardhealth.Monitor
 }
 
-var isTls = 0
+var protocolFlags atomic.Uint32
 
-var isHttp = 0
+func ValidateProtocolFlags(h, t, s int) error {
+	for i, v := range []int{h, t, s} {
+		if v != 0 && v != 1 {
+			return fmt.Errorf("%s must be 0 or 1", []string{"http", "tls", "socks"}[i])
+		}
+	}
+	return nil
+}
 
-var isSocks = 0
-
-var needWrap = false
-
-// SetProtocolBlock sets protocol blocking switches and recomputes wrapper need
-func SetProtocolBlock(httpOn int, tlsOn int, socksOn int) {
-    isHttp = httpOn
-    isTls = tlsOn
-    isSocks = socksOn
-    needWrap = isTls+isSocks+isHttp > 0
+func SetProtocolBlock(httpOn, tlsOn, socksOn int) {
+	protocolFlags.Store(uint32(httpOn | tlsOn<<1 | socksOn<<2))
 }
 
 type Option func(opts *options)
-
-func init() {
-	for _, arg := range os.Args[1:] {
-		if arg == "-V" || arg == "-h" || arg == "--help" {
-			return
-		}
-	}
-	_, err := LoadConfig("config.json")
-	fmt.Println("config.json loaded")
-	if err != nil {
-		log.Fatal(err)
-	}
-	needWrap = isTls+isSocks+isHttp > 0
-}
 
 func AdmissionOption(admission admission.Admission) Option {
 	return func(opts *options) {
@@ -142,14 +127,22 @@ func TargetHealthOption(monitor *forwardhealth.Monitor) Option {
 	return func(opts *options) { opts.targetHealth = monitor }
 }
 
+type acceptedTCP struct{ conn net.Conn }
+type TCPConnections struct {
+	activeMu  sync.Mutex
+	activeTCP map[*acceptedTCP]struct{}
+	drainTCP  bool
+}
+
 type defaultService struct {
-	name     string
-	listener listener.Listener
-	handler  handler.Handler
-	status   *Status
-	options  options
+	*TCPConnections
+	name         string
+	listener     listener.Listener
+	handler      handler.Handler
+	status       *Status
+	options      options
 	probeContext context.Context
-	stopProbes context.CancelFunc
+	stopProbes   context.CancelFunc
 }
 
 func NewService(name string, ln listener.Listener, h handler.Handler, opts ...Option) service.Service {
@@ -158,10 +151,11 @@ func NewService(name string, ln listener.Listener, h handler.Handler, opts ...Op
 		opt(&options)
 	}
 	s := &defaultService{
-		name:     name,
-		listener: ln,
-		handler:  h,
-		options:  options,
+		TCPConnections: &TCPConnections{},
+		name:           name,
+		listener:       ln,
+		handler:        h,
+		options:        options,
 		status: &Status{
 			createTime: time.Now(),
 			events:     make([]Event, 0, MaxEventSize),
@@ -285,9 +279,27 @@ func (s *defaultService) Serve() error {
 			continue
 		}
 
+		var accepted *acceptedTCP
+		if strings.HasPrefix(conn.LocalAddr().Network(), "tcp") {
+			accepted = &acceptedTCP{conn}
+			s.activeMu.Lock()
+			if s.drainTCP {
+				s.activeMu.Unlock()
+				conn.Close()
+				continue
+			}
+			if s.activeTCP == nil {
+				s.activeTCP = make(map[*acceptedTCP]struct{})
+			}
+			s.activeTCP[accepted] = struct{}{}
+			s.activeMu.Unlock()
+		}
 		wg.Add(1)
 
 		go func() {
+			if accepted != nil {
+				defer func() { s.activeMu.Lock(); delete(s.activeTCP, accepted); s.activeMu.Unlock() }()
+			}
 			defer wg.Done()
 
 			if v := xmetrics.GetCounter(xmetrics.MetricServiceRequestsCounter,
@@ -309,7 +321,7 @@ func (s *defaultService) Serve() error {
 				}()
 			}
 
-			if needWrap {
+			if protocolFlags.Load() != 0 && strings.HasPrefix(conn.RemoteAddr().Network(), "tcp") {
 				conn = wrapConnPDetection(conn)
 			}
 
@@ -333,6 +345,22 @@ func (s *defaultService) Status() *Status {
 
 func (s *defaultService) TargetHealthStatus() map[string]forwardhealth.Snapshot {
 	return s.options.targetHealth.Status()
+}
+
+// Reuse the accepted sockets only for the same logical service during an update or rollback.
+func (s *defaultService) Connections() *TCPConnections     { return s.TCPConnections }
+func (s *defaultService) UseConnections(c *TCPConnections) { s.TCPConnections = c }
+
+// CloseActiveTCP closes connections owned by the committed service.
+func (s *TCPConnections) CloseActiveTCP() {
+	s.activeMu.Lock()
+	s.drainTCP = true
+	clients := s.activeTCP
+	s.activeTCP = nil
+	s.activeMu.Unlock()
+	for client := range clients {
+		client.conn.Close()
+	}
 }
 
 func (s *defaultService) Close() error {
@@ -395,6 +423,9 @@ func (s *defaultService) observeStats(ctx context.Context) {
 	}
 
 	var events []observer.Event
+	var withheldIn, withheldOut uint64
+	var nextAttempt time.Time
+	backoff := time.Second
 
 	ticker := time.NewTicker(d)
 	defer ticker.Stop()
@@ -408,7 +439,6 @@ func (s *defaultService) observeStats(ctx context.Context) {
 				if err := s.options.observer.Observe(ctx, events); err == nil {
 					events = nil
 				}
-				continue
 			}
 
 			st := s.status.Stats()
@@ -417,9 +447,37 @@ func (s *defaultService) observeStats(ctx context.Context) {
 			}
 
 			isUpdated := st.IsUpdated()
-			if isUpdated {
-				inputBytes := st.Get(stats.KindInputBytes)
-				outputBytes := st.Get(stats.KindOutputBytes)
+			inputBytes := st.Get(stats.KindInputBytes)
+			outputBytes := st.Get(stats.KindOutputBytes)
+			// An ambiguous batch remains visible in stats but is excluded from future sends.
+			if (inputBytes > withheldIn || outputBytes > withheldOut) && !time.Now().Before(nextAttempt) {
+				input, output := inputBytes-withheldIn, outputBytes-withheldOut
+				success, err := sendTrafficReport(ctx, TrafficReportItem{N: s.name, U: int64(output), D: int64(input)})
+				if err != nil {
+					nextAttempt = time.Now().Add(backoff/2 + time.Duration(rand.Int63n(int64(backoff/2)+1)))
+					backoff = min(2*backoff, 5*time.Minute)
+				}
+				if errors.Is(err, errReportUnconfirmed) {
+					unconfirmedInput.Add(input)
+					unconfirmedOutput.Add(output)
+					withheldIn += input
+					withheldOut += output
+					if counters, ok := st.(*xstats.Stats); ok {
+						counters.WithheldInput.Store(withheldIn)
+						counters.WithheldOutput.Store(withheldOut)
+					}
+					fmt.Printf("服务 %s 计费应答不确定，待核对入 %d 出 %d 字节 %s\n", s.name, input, output, reportTraceSummary(err))
+				} else if err != nil {
+
+					fmt.Printf("服务 %s 流量上报失败，将重试: %v\n", s.name, err)
+				} else if success {
+					if counters, ok := st.(*xstats.Stats); ok {
+						counters.AcknowledgeTraffic(input, output)
+					}
+					backoff = time.Second
+				}
+			}
+			if isUpdated && len(events) == 0 {
 
 				evs := []observer.Event{
 					xstats.StatsEvent{
@@ -432,22 +490,6 @@ func (s *defaultService) observeStats(ctx context.Context) {
 						TotalErrs:    st.Get(stats.KindTotalErrs),
 					},
 				}
-				if outputBytes > 0 || inputBytes > 0 {
-					reportItems := TrafficReportItem{
-						N: s.name,
-						U: int64(outputBytes),
-						D: int64(inputBytes),
-					}
-					success, err := sendTrafficReport(ctx, reportItems)
-					if err != nil {
-						fmt.Printf("发送流量报告失败: %v", err)
-					} else if success {
-						if xstats, ok := st.(*xstats.Stats); ok {
-							xstats.ResetTraffic(st.Get(stats.KindInputBytes)-inputBytes, st.Get(stats.KindOutputBytes)-outputBytes)
-						}
-					}
-				}
-
 				if err := s.options.observer.Observe(ctx, evs); err != nil {
 					fmt.Printf("发送观察器事件失败: %v", err)
 					events = evs
@@ -478,45 +520,113 @@ func wrapConnPDetection(conn net.Conn) net.Conn {
 	}
 }
 
+var unconfirmedInput, unconfirmedOutput atomic.Uint64
+
+// UnconfirmedTraffic reports process-lifetime bytes whose accounting receipt was lost.
+func UnconfirmedTraffic() (uint64, uint64) {
+	return unconfirmedInput.Load(), unconfirmedOutput.Load()
+}
+
 type detectConn struct {
 	net.Conn
-	reader   *bufio.Reader
-	detected bool
+	reader                  *bufio.Reader
+	detected                bool
+	readMu                  sync.Mutex
+	deadlineMu              sync.Mutex
+	deadline, probeDeadline time.Time
+	detectErr               error
 }
 
+func effectiveDeadline(caller, probe time.Time) time.Time {
+	if !probe.IsZero() && (caller.IsZero() || probe.Before(caller)) {
+		return probe
+	}
+	return caller
+}
+func (c *detectConn) setCallerReadLocked(t time.Time) error {
+	if err := c.Conn.SetReadDeadline(effectiveDeadline(t, c.probeDeadline)); err != nil {
+		return err
+	}
+	c.deadline = t
+	return nil
+}
+func (c *detectConn) SetReadDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	return c.setCallerReadLocked(t)
+}
+func (c *detectConn) SetDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	if err := c.Conn.SetWriteDeadline(t); err != nil {
+		return err
+	}
+	return c.setCallerReadLocked(t)
+}
+func (c *detectConn) setProbeDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	if err := c.Conn.SetReadDeadline(effectiveDeadline(c.deadline, t)); err != nil {
+		return err
+	}
+	c.probeDeadline = t
+	return nil
+}
 func (c *detectConn) Read(b []byte) (int, error) {
-	n, err := c.reader.Read(b)
-	if n > 0 && !c.detected {
-		c.detected = true
-		if detectProtocol(b[:n], c.Conn) {
-			return 0, fmt.Errorf("connection blocked")
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if c.detectErr != nil {
+		return 0, c.detectErr
+	}
+	if !c.detected && len(b) > 0 {
+		flags := protocolFlags.Load()
+		// Only wait for more data while the bytes could still be a blocked prefix.
+		if _, err := c.reader.Peek(1); err != nil {
+			return 0, err
 		}
+		for n := 1; n <= 257; n++ {
+			data, err := c.reader.Peek(n)
+			if err != nil {
+				c.detectErr = fmt.Errorf("incomplete protocol prefix: %w", err)
+				return 0, c.detectErr
+			}
+			blocked := flags&1 != 0 && detectHTTP(data) || flags&2 != 0 && detectTLS(data) || flags&4 != 0 && detectSOCKS(data)
+			if blocked {
+				c.detectErr = errors.New("connection blocked")
+				return 0, c.detectErr
+			}
+			possible := false
+			if flags&1 != 0 {
+				for _, method := range []string{"GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "CONNECT"} {
+					if bytes.HasPrefix([]byte(method), data) {
+						possible = true
+						break
+					}
+				}
+			}
+			if flags&2 != 0 && data[0] == 0x16 && n < 5 && (n < 2 || data[1] == 3) && (n < 3 || data[2] >= 1 && data[2] <= 4) {
+				possible = true
+			}
+			if flags&4 != 0 && (data[0] == 4 && n < 7 && (n < 2 || data[1] == 1 || data[1] == 2) || data[0] == 5 && (n < 2 || n < 2+int(data[1]))) {
+				possible = true
+			}
+			if !possible {
+				break
+			}
+			if n == 257 {
+				c.detectErr = errors.New("protocol prefix exceeds limit")
+				return 0, c.detectErr
+			}
+			if n == 1 {
+				if err := c.setProbeDeadline(time.Now().Add(500 * time.Millisecond)); err != nil {
+					return 0, err
+				}
+				defer c.setProbeDeadline(time.Time{})
+			}
+		}
+		c.detected = true
 	}
-	return n, err
-}
-
-func detectProtocol(data []byte, conn net.Conn) (blocked bool) {
-	// 如果是 UDP，则不检测，直接放行
-	if conn.RemoteAddr().Network() == "udp" || conn.RemoteAddr().Network() == "udp4" || conn.RemoteAddr().Network() == "udp6" {
-		return false
-	}
-
-	if isHttp == 1 && detectHTTP(data) {
-		conn.Close()
-		return true
-	}
-
-	if isTls == 1 && detectTLS(data) {
-		conn.Close()
-		return true
-	}
-
-	if isSocks == 1 && detectSOCKS(data) {
-		conn.Close()
-		return true
-	}
-
-	return false
+	return c.reader.Read(b)
 }
 
 func detectHTTP(data []byte) bool {
@@ -589,36 +699,4 @@ func detectSOCKS(data []byte) bool {
 		}
 	}
 	return false
-}
-
-// Config 配置结构体
-type Config struct {
-	Addr   string `json:"addr"`
-	Secret string `json:"secret"`
-	Http   int    `json:"http"`
-	Tls    int    `json:"tls"`
-	Socks  int    `json:"socks"`
-}
-
-func LoadConfig(configPath string) (string, error) {
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		return "", fmt.Errorf("配置文件不存在: %s", configPath)
-	}
-
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		return "", fmt.Errorf("读取配置文件失败: %v", err)
-	}
-
-	var config Config
-	if err := json.Unmarshal(data, &config); err != nil {
-		return "", fmt.Errorf("解析配置文件失败: %v", err)
-	}
-
-	isTls = config.Tls
-	isSocks = config.Socks
-	isHttp = config.Http
-
-	return "", nil
-
 }

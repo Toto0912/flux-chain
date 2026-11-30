@@ -6,12 +6,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"time"
 )
 
 // AESCrypto AES 加密器结构
 type AESCrypto struct {
-	key []byte
+	aead cipher.AEAD
 }
 
 // NewAESCrypto 创建新的 AES 加密器
@@ -23,10 +25,16 @@ func NewAESCrypto(secret string) (*AESCrypto, error) {
 
 	// 使用 SHA256 将密码转换为 32 字节密钥
 	hash := sha256.Sum256([]byte(secret))
-	
-	return &AESCrypto{
-		key: hash[:],
-	}, nil
+
+	block, err := aes.NewCipher(hash[:])
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	return &AESCrypto{aead: aead}, nil
 }
 
 // Encrypt 加密数据
@@ -37,18 +45,7 @@ func (a *AESCrypto) Encrypt(data []byte) (string, error) {
 		return "", fmt.Errorf("待加密数据不能为空")
 	}
 
-	// 创建 AES cipher
-	block, err := aes.NewCipher(a.key)
-	if err != nil {
-		return "", fmt.Errorf("创建 AES cipher 失败: %v", err)
-	}
-
-	// 使用 GCM 模式
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", fmt.Errorf("创建 GCM 失败: %v", err)
-	}
-
+	gcm := a.aead
 	// 生成随机 nonce
 	nonce := make([]byte, gcm.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
@@ -79,18 +76,7 @@ func (a *AESCrypto) Decrypt(encryptedData string) ([]byte, error) {
 		return nil, fmt.Errorf("base64 解码失败: %v", err)
 	}
 
-	// 创建 AES cipher
-	block, err := aes.NewCipher(a.key)
-	if err != nil {
-		return nil, fmt.Errorf("创建 AES cipher 失败: %v", err)
-	}
-
-	// 使用 GCM 模式
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("创建 GCM 失败: %v", err)
-	}
-
+	gcm := a.aead
 	nonceSize := gcm.NonceSize()
 	if len(encrypted) < nonceSize {
 		return nil, fmt.Errorf("加密数据长度不足")
@@ -121,4 +107,18 @@ func (a *AESCrypto) DecryptString(encryptedData string) (string, error) {
 		return "", err
 	}
 	return string(plaintext), nil
-} 
+}
+func (a *AESCrypto) Envelope(payload []byte) ([]byte, error) {
+	if a == nil {
+		return nil, fmt.Errorf("missing message encryptor")
+	}
+	encoded, err := a.Encrypt(payload)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(struct {
+		Encrypted bool   `json:"encrypted"`
+		Data      string `json:"data"`
+		Timestamp int64  `json:"timestamp"`
+	}{true, encoded, time.Now().Unix()})
+}

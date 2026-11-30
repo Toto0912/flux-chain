@@ -3,6 +3,7 @@ package wrapper
 import (
 	"errors"
 	"net"
+	"sync"
 	"syscall"
 
 	limiter "github.com/go-gost/core/limiter/conn"
@@ -16,7 +17,9 @@ var (
 // serverConn is a server side Conn with metrics supported.
 type serverConn struct {
 	net.Conn
-	limiter limiter.Limiter
+	limiter   limiter.Limiter
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func WrapConn(limiter limiter.Limiter, c net.Conn) net.Conn {
@@ -39,8 +42,8 @@ func (c *serverConn) SyscallConn() (rc syscall.RawConn, err error) {
 }
 
 func (c *serverConn) Close() error {
-	c.limiter.Allow(-1)
-	return c.Conn.Close()
+	c.closeOnce.Do(func() { c.limiter.Allow(-1); c.closeErr = c.Conn.Close() })
+	return c.closeErr
 }
 
 func (c *serverConn) Metadata() metadata.Metadata {

@@ -18,8 +18,8 @@ import com.admin.mapper.TunnelMapper;
 import com.admin.service.NodeService;
 import com.admin.service.TunnelService;
 import com.admin.service.ViteConfigService;
-import com.alibaba.fastjson.JSONObject;
-import com.alibaba.fastjson.JSON;
+import com.alibaba.fastjson2.JSONObject;
+import com.alibaba.fastjson2.JSON;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
@@ -114,6 +114,7 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
     @Override
     public R getAllNodes() {
         List<Node> nodeList = this.list();
+        nodeList.forEach(node -> node.setStatus(WebSocketServer.online(node.getId()) ? 1 : 0));
         hideNodeSecrets(nodeList);
         return R.ok(nodeList);
     }
@@ -125,6 +126,7 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
      * @return 更新结果响应
      */
     @Override
+    @com.admin.common.annotation.SerializeNodePorts
     public R updateNode(NodeUpdateDto nodeUpdateDto) {
         // 1. 验证节点是否存在
         Node node = this.getById(nodeUpdateDto.getId());
@@ -132,8 +134,26 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
             return R.err(ERROR_NODE_NOT_FOUND);
         }
 
+        Node updateNode = buildUpdateNode(nodeUpdateDto);
+        boolean addressChanged = !Objects.equals(node.getServerIp(),updateNode.getServerIp());
+        boolean narrowed = updateNode.getPortSta() > node.getPortSta() || updateNode.getPortEnd() < node.getPortEnd();
+        if (addressChanged || narrowed) {
+            Long pending = intents.pendingForNode(node.getId());
+            if (pending != null) return R.err("节点有待处理规则 " + pending);
+            if (addressChanged) {
+                var rules = db.queryForList("SELECT f.id FROM forward f JOIN tunnel t ON t.id=f.tunnel_id WHERE t.type=2 AND t.out_node_id=?", Long.class,node.getId());
+                if (!rules.isEmpty()) return R.err("现有转发依赖节点地址 " + rules);
+                R chain = checkForwardChainUsage(node.getId());
+                if (chain.getCode()!=0) return chain;
+            }
+            if (narrowed) {
+                var used = portUsage.collectUsedPorts(null,null).getOrDefault(node.getId(),java.util.Set.of());
+                var outside = used.stream().filter(p -> p < updateNode.getPortSta() || p > updateNode.getPortEnd()).sorted().toList();
+                if (!outside.isEmpty()) return R.err("新端口范围不包含已预留端口 " + outside);
+            }
+        }
         //1.1 如果节点在线 且传入更新的 http/tls/socks 任意一项与数据库不一致，则通过 WS 通知节点更新设置
-        boolean online = node.getStatus() != null && node.getStatus() == 1;
+        boolean online = WebSocketServer.online(node.getId());
         Integer newHttp = nodeUpdateDto.getHttp();
         Integer newTls = nodeUpdateDto.getTls();
         Integer newSocks = nodeUpdateDto.getSocks();
@@ -142,42 +162,27 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
         boolean tlsChanged = newTls != null && !newTls.equals(node.getTls());
         boolean socksChanged = newSocks != null && !newSocks.equals(node.getSocks());
 
-        if (online && (httpChanged || tlsChanged || socksChanged)) {
+        boolean protocolsChanged = httpChanged || tlsChanged || socksChanged;
+        if (protocolsChanged && !online) return R.err("节点未连接，协议设置未保存，请重试");
+        if (protocolsChanged) {
             JSONObject req = new JSONObject();
-            req.put("http", newHttp);
-            req.put("tls", newTls);
-            req.put("socks", newSocks);
+            req.put("http", newHttp != null ? newHttp : node.getHttp());
+            req.put("tls", newTls != null ? newTls : node.getTls());
+            req.put("socks", newSocks != null ? newSocks : node.getSocks());
 
-            GostDto gostResult = WebSocketServer.send_msg(node.getId(), req, "SetProtocol");
-            if (!Objects.equals(gostResult.getMsg(), "OK")){
-                return R.err(gostResult.getMsg());
-            }
+            GostDto ack = WebSocketServer.setProtocol(node.getId(),req,protocolSnapshot(node),() -> updateById(updateNode));
+            if (!Objects.equals(ack.getCode(),0)) return R.err(ack.getMsg());
+        } else {
+            updateNode.setHttp(null); updateNode.setTls(null); updateNode.setSocks(null);
+            if (!updateById(updateNode)) return R.err(ERROR_UPDATE_MSG);
         }
-
-
-        // 2. 构建更新对象并执行更新
-        Node updateNode = buildUpdateNode(nodeUpdateDto);
-        boolean result = this.updateById(updateNode);
-
-        // 更新隧道入口ip
-        List<Tunnel> inNodeId = tunnelService.list(new QueryWrapper<Tunnel>().eq("in_node_id", updateNode.getId()));
-        if (!inNodeId.isEmpty()) {
-            for (Tunnel tunnel : inNodeId) {
-                tunnel.setInIp(updateNode.getIp());
-            }
-            tunnelService.updateBatchById(inNodeId);
-        }
-
-        // 更新服务器出口ip
-        List<Tunnel> outNodeId = tunnelService.list(new QueryWrapper<Tunnel>().eq("out_node_id", updateNode.getId()));
-        if (!outNodeId.isEmpty()) {
-            for (Tunnel tunnel : outNodeId) {
-                tunnel.setOutIp(updateNode.getServerIp());
-            }
-            tunnelService.updateBatchById(outNodeId);
-        }
-
-        return result ? R.ok(SUCCESS_UPDATE_MSG) : R.err(ERROR_UPDATE_MSG);
+        if (!Objects.equals(node.getIp(),updateNode.getIp()))
+            tunnelService.update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Tunnel>()
+                    .eq("in_node_id",node.getId()).set("in_ip",updateNode.getIp()));
+        if (addressChanged)
+            tunnelService.update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Tunnel>()
+                    .eq("out_node_id",node.getId()).set("out_ip",updateNode.getServerIp()));
+        return R.ok(SUCCESS_UPDATE_MSG);
     }
 
     /**
@@ -187,7 +192,12 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
      * @param id 节点ID
      * @return 删除结果响应
      */
+    @javax.annotation.Resource private org.springframework.jdbc.core.JdbcTemplate db;
+    @javax.annotation.Resource private com.admin.service.NodePortUsageService portUsage;
+    @javax.annotation.Resource private com.admin.service.ForwardIntentService intents;
+
     @Override
+    @com.admin.common.annotation.SerializeNodePorts
     public R deleteNode(Long id) {
         // 1. 验证节点是否存在
         Node node = this.getById(id);
@@ -202,7 +212,13 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
         }
 
         // 3. 执行删除操作
+        Long pending=intents.pendingForNode(id);
+        if(pending!=null)return R.err("节点仍有待处理规则 "+pending+"，请先完成同步或按端确认退役");
         boolean result = this.removeById(id);
+        if (result) {
+            WebSocketServer.forgetNode(id, node.getSecret());
+            com.admin.controller.FlowController.forgetSecret(node.getSecret());
+        }
         return result ? R.ok(SUCCESS_DELETE_MSG) : R.err(ERROR_DELETE_MSG);
     }
 
@@ -217,7 +233,7 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
     public Node getNodeById(Long id) {
         Node node = this.getById(id);
         if (node == null) {
-            throw new RuntimeException(ERROR_NODE_NOT_FOUND);
+            throw new com.admin.common.exception.ForwardValidationException(ERROR_NODE_NOT_FOUND);
         }
         return node;
     }
@@ -255,6 +271,14 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
      * @param nodeUpdateDto 节点更新DTO
      * @return 构建完成的更新对象
      */
+    private JSONObject protocolSnapshot(Node node) {
+        JSONObject previous = new JSONObject();
+        previous.put("http", node.getHttp());
+        previous.put("tls", node.getTls());
+        previous.put("socks", node.getSocks());
+        return previous;
+    }
+
     private Node buildUpdateNode(NodeUpdateDto nodeUpdateDto) {
         Node node = new Node();
         node.setId(nodeUpdateDto.getId());
@@ -308,6 +332,8 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
     private R checkForwardChainUsage(Long nodeId) {
         List<ForwardChain> chains = forwardChainMapper.selectList(new QueryWrapper<ForwardChain>()
                 .select("id", "name", "in_node_id", "hops_json"));
+        chains = new ArrayList<>(chains);
+        for (String saved : forwardChainMapper.rollbackConfigs()) chains.add(JSON.parseObject(saved,ForwardChain.class));
         List<String> references = new ArrayList<>();
         // Paused chains also retain their node references and must remain valid.
         for (ForwardChain chain : chains) {
@@ -406,7 +432,7 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
         StringBuilder command = new StringBuilder();
         
         // 固定发布版本，自动获取 FluxChain 修改版节点；参数始终经过 shell 转义。
-        command.append("curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.1.7/install.sh -o install.sh && bash ./install.sh");
+        command.append("curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.1.8/install.sh -o install.sh && bash ./install.sh");
         
         // 处理服务器地址，如果是IPv6需要添加方括号
         String processedServerAddr = processServerAddress(viteConfig.getValue());
@@ -499,22 +525,22 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
     private void validatePortRange(Integer portSta, Integer portEnd) {
         // 检查起始端口是否为空
         if (portSta == null) {
-            throw new RuntimeException(ERROR_PORT_STA_REQUIRED);
+            throw new com.admin.common.exception.ForwardValidationException(ERROR_PORT_STA_REQUIRED);
         }
         
         // 检查结束端口是否为空
         if (portEnd == null) {
-            throw new RuntimeException(ERROR_PORT_END_REQUIRED);
+            throw new com.admin.common.exception.ForwardValidationException(ERROR_PORT_END_REQUIRED);
         }
         
         // 检查端口范围是否在有效区间内
         if (portSta < 1 || portSta > 65535 || portEnd < 1 || portEnd > 65535) {
-            throw new RuntimeException(ERROR_PORT_RANGE_INVALID);
+            throw new com.admin.common.exception.ForwardValidationException(ERROR_PORT_RANGE_INVALID);
         }
         
         // 检查端口顺序是否正确
         if (portEnd < portSta) {
-            throw new RuntimeException(ERROR_PORT_ORDER_INVALID);
+            throw new com.admin.common.exception.ForwardValidationException(ERROR_PORT_ORDER_INVALID);
         }
     }
 

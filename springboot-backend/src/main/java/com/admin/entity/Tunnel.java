@@ -17,6 +17,9 @@ import lombok.EqualsAndHashCode;
 @EqualsAndHashCode(callSuper = true)
 public class Tunnel extends BaseEntity {
 
+    @com.baomidou.mybatisplus.annotation.TableField(exist=false)
+    private String syncGeneration;
+
     private static final long serialVersionUID = 1L;
 
     /**

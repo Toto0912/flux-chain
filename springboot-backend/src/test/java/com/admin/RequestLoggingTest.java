@@ -68,6 +68,24 @@ class RequestLoggingTest {
     }
 
     @Test
+    void debugAndExceptionsContainOnlyOperationMetadata() throws Throwable {
+        logger.setLevel(Level.DEBUG);
+        MockHttpServletRequest request = (MockHttpServletRequest) ((ServletRequestAttributes) RequestContextHolder.getRequestAttributes()).getRequest();
+        request.addHeader("Authorization", "malformed-fixture");
+        JoinPoint point=invocation("readAll");
+        when(point.getArgs()).thenReturn(new Object[]{"fixture-password"});
+        LogAspect aspect=new LogAspect();
+        aspect.log(point,R.ok("fixture-token"));
+        aspect.recordLog(point,new IllegalArgumentException("fixture-secret"));
+        assertEquals(2,events.list.size());
+        for (ILoggingEvent event: events.list) {
+            assertFalse(event.getFormattedMessage().contains("fixture-"));
+            assertNull(event.getThrowableProxy());
+        }
+        verify(point,never()).getArgs();
+    }
+
+    @Test
     void pollingRequestsProduceNoInfoLogAndSkipDataSerialization() throws Throwable {
         JoinPoint point = invocation("readAll");
         new LogAspect().log(point, R.ok(Map.of("result", "large-polling-response")));

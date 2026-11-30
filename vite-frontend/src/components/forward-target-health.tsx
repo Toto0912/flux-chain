@@ -44,7 +44,10 @@ export function TargetHealthFields({ settings, targets, latency, onChange }: {
     settings.udpEchoPort && settings.udpEchoPort !== UDP_ECHO_PORT ? String(settings.udpEchoPort) : ""
   );
   useEffect(() => {
-    setEchoPortText(settings.udpEchoPort && settings.udpEchoPort !== UDP_ECHO_PORT ? String(settings.udpEchoPort) : "");
+    setEchoPortText(current => {
+      if (current !== "" && Object.is(Number(current), settings.udpEchoPort)) return current;
+      return settings.udpEchoPort == null || settings.udpEchoPort === UDP_ECHO_PORT ? "" : String(settings.udpEchoPort);
+    });
   }, [settings.udpEchoPort]);
 
   return (
@@ -154,7 +157,7 @@ interface TargetHealthStatus {
 function ProbeDelay({ sample, waiting = false }: { sample: ProbeSample; waiting?: boolean }) {
   return (
     <Chip size="sm" variant="flat" color={waiting ? "default" : sample.available ? "success" : "danger"}>
-      {waiting ? "等待探测" : sample.available ? `${sample.latencyMs?.toFixed(1)} ms` : "未通过"}
+      {waiting ? "等待探测" : sample.available ? (sample.latencyMs == null ? "暂无延迟" : `${sample.latencyMs.toFixed(1)} ms`) : "未通过"}
     </Chip>
   );
 }

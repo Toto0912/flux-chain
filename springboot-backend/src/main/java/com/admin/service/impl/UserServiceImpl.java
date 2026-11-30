@@ -8,7 +8,7 @@ import com.admin.common.dto.*;
 import com.admin.common.lang.R;
 import com.admin.common.utils.GostUtil;
 import com.admin.common.utils.JwtUtil;
-import com.admin.common.utils.Md5Util;
+import com.admin.common.utils.Credentials;
 import com.admin.entity.*;
 import com.admin.mapper.ForwardMapper;
 import com.admin.mapper.UserMapper;
@@ -77,8 +77,6 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
     private static final String ERROR_PASSWORD_NOT_MATCH = "新密码和确认密码不匹配";
 
     /** 默认账号密码 */
-    private static final String DEFAULT_USERNAME = "admin_user";
-    private static final String DEFAULT_PASSWORD = "admin_user";
     
     /** 登录响应字段名 */
     private static final String LOGIN_TOKEN_FIELD = "token";
@@ -148,10 +146,13 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
 
         // 3. 生成令牌并返回用户信息
         User user = validationResult.getUser();
+        if (Integer.valueOf(0).equals(user.getRoleId()) && com.admin.common.utils.Md5Util.md5("admin_user").equals(user.getPwd()))
+            return R.err("历史默认管理员需在安装主机执行 panel_install.sh init-admin 后初始化");
+        if (!Credentials.upgradeVerified(user,loginDto.getPassword(),this)) return R.err("账号凭据已更新，请重新登录");
         String token = JwtUtil.generateToken(user);
         
         // 4. 检查是否使用默认账号密码
-        boolean requirePasswordChange = isDefaultCredentials(loginDto.getUsername(), loginDto.getPassword());
+        boolean requirePasswordChange = Credentials.initializing(user);
         
         return R.ok(MapUtil.builder()
                 .put(LOGIN_TOKEN_FIELD, token)
@@ -168,6 +169,8 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
      * @param userDto 用户创建数据传输对象
      * @return 创建结果响应
      */
+    @org.springframework.context.annotation.Lazy @javax.annotation.Resource private com.admin.service.QuotaPauseService limitChanges;
+
     @Override
     public R createUser(UserDto userDto) {
         // 1. 验证用户名唯一性
@@ -207,6 +210,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
      * @return 更新结果响应
      */
     @Override
+    @com.admin.common.annotation.SerializeNodePorts
     public R updateUser(UserUpdateDto userUpdateDto) {
         // 1. 验证用户是否存在
         if (!isUserExists(userUpdateDto.getId())) {
@@ -227,7 +231,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
 
         // 4. 构建更新实体并保存
         User updateUser = buildUpdateUserEntity(userUpdateDto);
-        boolean result = this.updateById(updateUser);
+        boolean result = limitChanges.saveLimits(updateUser.getId(), null, updateUser.getId(), updateUser.getFlowResetTime(), () -> this.updateById(updateUser));
         
         if (result) {
             // 5. 处理到期时间延时任务
@@ -245,25 +249,20 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
      * @return 删除结果响应
      */
     @Override
+    @com.admin.common.annotation.SerializeNodePorts
+    @org.springframework.transaction.annotation.Transactional
     public R deleteUser(Long id) {
+        intents.lockOwner(id);
         // 1. 验证删除条件
         R deleteValidationResult = validateUserDeletion(id);
         if (deleteValidationResult.getCode() != 0) {
             return deleteValidationResult;
         }
 
-        try {
-            // 2. 级联删除用户相关数据
-            deleteUserRelatedData(id);
-            statisticsFlowService.remove(new QueryWrapper<StatisticsFlow>().eq("user_id", id));
-            // 3. 删除用户
-            boolean result = this.removeById(id);
-            return result ? R.ok(SUCCESS_DELETE_MSG) : R.err(ERROR_DELETE_FAILED);
-            
-        } catch (Exception e) {
-            e.printStackTrace();
-            return R.err("删除用户时发生错误：" + e.getMessage());
-        }
+        deleteUserRelatedData(id);
+        statisticsFlowService.remove(new QueryWrapper<StatisticsFlow>().eq("user_id",id));
+        if(!removeById(id))throw new com.admin.common.exception.ForwardValidationException(ERROR_DELETE_FAILED);
+        return R.ok(SUCCESS_DELETE_MSG);
     }
 
     /**
@@ -314,8 +313,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
 
             // 3. 验证当前密码是否正确
             User user = currentUser.getUser();
-            String currentPasswordMd5 = Md5Util.md5(changePasswordDto.getCurrentPassword());
-            if (!user.getPwd().equals(currentPasswordMd5)) {
+            if (!Credentials.matches(changePasswordDto.getCurrentPassword(), user.getPwd())) {
                 return R.err(ERROR_CURRENT_PASSWORD_WRONG);
             }
 
@@ -331,34 +329,27 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
             User updateUser = new User();
             updateUser.setId(user.getId());
             updateUser.setUser(changePasswordDto.getNewUsername());
-            updateUser.setPwd(Md5Util.md5(changePasswordDto.getNewPassword()));
+            if (Credentials.initializing(user) && (changePasswordDto.getNewPassword().equals(changePasswordDto.getCurrentPassword()) || "admin_user".equals(changePasswordDto.getNewPassword()))) return R.err("请设置新的管理口令");
+            updateUser.setPwd(Credentials.hash(changePasswordDto.getNewPassword()));
             updateUser.setUpdatedTime(System.currentTimeMillis());
             
-            boolean result = this.updateById(updateUser);
+            boolean result = this.update(updateUser, new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<User>().eq("id", user.getId()).eq("pwd", user.getPwd()));
             return result ? R.ok("账号密码修改成功") : R.err(ERROR_UPDATE_FAILED);
             
         } catch (Exception e) {
-            e.printStackTrace();
-            return R.err("修改账号密码时发生错误：" + e.getMessage());
+            if (e instanceof org.springframework.dao.DuplicateKeyException) return R.err("用户名已存在");
+            throw e;
         }
     }
 
     @Override
     public R reset(ResetFlowDto resetFlowDto) {
-        if (resetFlowDto.getType() == 1){ // 清零账号流量
-            User user = this.getById(resetFlowDto.getId());
-            if (user == null) return R.err(ERROR_USER_NOT_FOUND);
-            user.setInFlow(0L);
-            user.setOutFlow(0L);
-            this.updateById(user);
-        }else { // 清零隧道流量
-            UserTunnel tunnel = userTunnelService.getById(resetFlowDto.getId());
-            if (tunnel == null) return R.err("隧道不存在");
-            tunnel.setInFlow(0L);
-            tunnel.setOutFlow(0L);
-            userTunnelService.updateById(tunnel);
-        }
-        return R.ok();
+        boolean updated = resetFlowDto.getType() == 1
+                ? update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<User>()
+                        .eq("id", resetFlowDto.getId()).set("in_flow", 0).set("out_flow", 0))
+                : userTunnelService.update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<UserTunnel>()
+                        .eq("id", resetFlowDto.getId()).set("in_flow", 0).set("out_flow", 0));
+        return updated ? R.ok() : R.err("清零对象不存在");
     }
 
     // ========== 私有辅助方法 ==========
@@ -376,7 +367,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
             return LoginValidationResult.error(ERROR_LOGIN_CREDENTIALS);
         }
         
-        if (!user.getPwd().equals(Md5Util.md5(loginDto.getPassword()))) {
+        if (!Credentials.matches(loginDto.getPassword(), user.getPwd())) {
             return LoginValidationResult.error(ERROR_LOGIN_CREDENTIALS);
         }
         
@@ -387,16 +378,6 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
         return LoginValidationResult.success(user);
     }
 
-    /**
-     * 检查是否使用默认账号密码
-     * 
-     * @param username 用户名
-     * @param password 密码
-     * @return 是否是默认凭据
-     */
-    private boolean isDefaultCredentials(String username, String password) {
-        return DEFAULT_USERNAME.equals(username) || DEFAULT_PASSWORD.equals(password);
-    }
 
     /**
      * 验证用户名唯一性
@@ -431,7 +412,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
         BeanUtils.copyProperties(userDto, user);
         
         // 设置加密密码
-        user.setPwd(Md5Util.md5(userDto.getPwd()));
+        user.setPwd(Credentials.hash(userDto.getPwd()));
         
         // 设置默认属性
         user.setStatus(userDto.getStatus() != null ? userDto.getStatus() : USER_STATUS_ACTIVE);
@@ -469,7 +450,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
         
         // 处理密码更新
         if (StrUtil.isNotBlank(userUpdateDto.getPwd())) {
-            user.setPwd(Md5Util.md5(userUpdateDto.getPwd()));
+            user.setPwd(Credentials.hash(userUpdateDto.getPwd()));
         } else {
             user.setPwd(null); // 不更新密码字段
         }
@@ -538,22 +519,12 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
      */
     private void deleteUserForwardsAndGostServices(Long userId) {
         QueryWrapper<Forward> forwardQuery = new QueryWrapper<>();
-        forwardQuery.eq("user_id", userId);
+        forwardQuery.eq("user_id", userId).orderByAsc("id");
         List<Forward> userForwards = forwardMapper.selectList(forwardQuery);
         
-        for (Forward forward : userForwards) {
-            try {
-                // 删除Gost服务
-                deleteGostServicesForForward(forward, userId);
-            } catch (Exception e) {
-                // 记录错误但继续删除，避免因为Gost服务删除失败而阻断用户删除
-                System.err.println("删除用户转发对应的Gost服务失败，转发ID: " + forward.getId() + ", 错误: " + e.getMessage());
-            }
-            
-            // 删除数据库中的转发记录
-            forwardMapper.deleteById(forward.getId());
-        }
+        for(Forward rule:userForwards) intents.detachForOwnerDeletion(rule);
     }
+    @javax.annotation.Resource private com.admin.service.ForwardIntentService intents;
 
     /**
      * 删除转发对应的Gost服务
@@ -727,67 +698,26 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
      * @return 最近24小时流量统计列表
      */
     private List<StatisticsFlow> getLast24HoursFlowStatistics(Long userId) {
-        // 按ID倒序查最近24条记录（ID越大越新，时间就是23:00, 22:00, 21:00...这样倒序）
-        List<StatisticsFlow> recentFlows = statisticsFlowService.list(
-                new QueryWrapper<StatisticsFlow>()
-                        .eq("user_id", userId)
-                        .orderByDesc("id")
-                        .last("LIMIT 24")
-        );
-
-        List<StatisticsFlow> result = new ArrayList<>(recentFlows);
-
-        // 如果查出来的记录不足24条，需要补0和对应的时间
-        if (result.size() < 24) {
-            // 获取最早记录的时间，继续往前推
-            int startHour = getCurrentHour();
-            if (!result.isEmpty()) {
-                // 从最后一条记录的时间继续往前推
-                String lastTime = result.get(result.size() - 1).getTime();
-                startHour = parseHour(lastTime) - 1;
+        long hour = System.currentTimeMillis() / 3600000;
+        var samples = statisticsFlowService.list(new QueryWrapper<StatisticsFlow>().eq("user_id", userId)
+                .ge("created_time", (hour - 23) * 3600000).lt("created_time", (hour + 1) * 3600000).orderByAsc("id"));
+        var hours = new java.util.HashMap<Long, StatisticsFlow>();
+        samples.forEach(sample -> hours.put(sample.getCreatedTime() / 3600000, sample));
+        var result = new ArrayList<StatisticsFlow>();
+        for (long slot = hour; slot > hour - 24; slot--) {
+            var sample = hours.get(slot);
+            if (sample == null) {
+                sample = new StatisticsFlow();
+                sample.setUserId(userId);
+                sample.setFlow(0L);
+                sample.setTotalFlow(0L);
+                sample.setTime(java.time.Instant.ofEpochMilli(slot * 3600000).atZone(java.time.ZoneId.systemDefault())
+                        .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")));
             }
-
-            // 补0到24条
-            while (result.size() < 24) {
-                if (startHour < 0) startHour = 23; // 跨天处理
-
-                StatisticsFlow emptyFlow = new StatisticsFlow();
-                emptyFlow.setUserId(userId);
-                emptyFlow.setFlow(0L);
-                emptyFlow.setTotalFlow(0L);
-                emptyFlow.setTime(String.format("%02d:00", startHour));
-                result.add(emptyFlow);
-
-                startHour--;
-            }
+            result.add(sample);
         }
-
-        log.info("用户 {} 获取到 {} 条实际记录，补齐为 {} 条24小时记录", userId, recentFlows.size(), result.size());
         return result;
-
     }
-
-    /**
-     * 获取当前小时（0-23）
-     */
-    private int getCurrentHour() {
-        return java.time.LocalDateTime.now().getHour();
-    }
-
-    /**
-     * 解析时间字符串获取小时数
-     */
-    private int parseHour(String timeStr) {
-        try {
-            if (timeStr != null && timeStr.contains(":")) {
-                return Integer.parseInt(timeStr.split(":")[0]);
-            }
-        } catch (Exception e) {
-            // 解析失败，返回当前小时
-        }
-        return getCurrentHour();
-    }
-
 
     // ========== 内部数据类 ==========
 

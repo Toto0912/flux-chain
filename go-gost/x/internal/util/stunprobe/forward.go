@@ -199,6 +199,8 @@ func MeasureTunnel(ctx context.Context, conn net.Conn, linkOnly bool) (TunnelTim
 	if err := fillBindingRequest(request[:]); err != nil {
 		return result, err
 	}
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
 	deadline, _ := ctx.Deadline()
 	if err := conn.SetDeadline(deadline); err != nil {
 		return result, err

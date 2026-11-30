@@ -4,7 +4,7 @@ import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.joran.JoranConfigurator;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.rolling.RollingFileAppender;
-import ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy;
+import ch.qos.logback.core.rolling.TimeBasedRollingPolicy;
 import ch.qos.logback.core.status.Status;
 import ch.qos.logback.core.util.FileSize;
 import org.junit.jupiter.api.Test;
@@ -22,6 +22,10 @@ class LoggingConfigurationTest {
     private Path logDir;
 
     private LoggerContext configure(boolean smallFiles) throws Exception {
+        return configure(smallFiles, false);
+    }
+
+    private LoggerContext configure(boolean smallFiles, boolean retentionFixture) throws Exception {
         // Logback 1.2 treats the whole path as a regex; Windows sandbox temp paths
         // contain braces. Use a project-local directory without regex metacharacters.
         logDir = Files.createTempDirectory(Path.of("target"), "logback-smoke-").toAbsolutePath();
@@ -30,6 +34,15 @@ class LoggingConfigurationTest {
         xml = xml.replaceAll("<springProperty[^>]*/>", "")
                 .replace("scan=\"true\"", "scan=\"false\"");
         if (smallFiles) xml = xml.replace("100MB", "4KB");
+        if (retentionFixture) {
+            var date = java.time.LocalDate.of(2026, 5, 16);
+            long time = date.atTime(12, 0).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
+            xml = xml.replace("<maxFileSize>", "<currentTime>" + time + "</currentTime><maxFileSize>")
+                    .replace("1GB", "10KB");
+            Files.write(logDir.resolve(date.minusDays(31) + ".0.log.gz"), new byte[1000]);
+            Files.write(logDir.resolve(date.minusDays(1) + ".0.log.gz"), new byte[9000]);
+            Files.write(logDir.resolve(date + ".0.log.gz"), new byte[3000]);
+        }
         LoggerContext context = new LoggerContext();
         context.putProperty("logDir", logDir.toString().replace('\\', '/'));
         JoranConfigurator configurator = new JoranConfigurator();
@@ -49,12 +62,12 @@ class LoggingConfigurationTest {
             RollingFileAppender<ILoggingEvent> appender =
                     (RollingFileAppender<ILoggingEvent>) context.getLogger("ROOT").getAppender("logFile");
             assertTrue(appender.isStarted());
-            SizeAndTimeBasedRollingPolicy<?> policy =
-                    (SizeAndTimeBasedRollingPolicy<?>) appender.getRollingPolicy();
+            TimeBasedRollingPolicy<?> policy =
+                    (TimeBasedRollingPolicy<?>) appender.getRollingPolicy();
             assertEquals(30, policy.getMaxHistory());
             assertTrue(policy.isCleanHistoryOnStart());
             assertEquals(FileSize.valueOf("100MB").getSize(),
-                    ((FileSize) ReflectionTestUtils.getField(policy, "maxFileSize")).getSize());
+                    ((FileSize) ReflectionTestUtils.getField(policy.getTimeBasedFileNamingAndTriggeringPolicy(), "maxFileSize")).getSize());
             assertEquals(FileSize.valueOf("1GB").getSize(),
                     ((FileSize) ReflectionTestUtils.getField(policy, "totalSizeCap")).getSize());
             assertFalse(context.getLogger("com.admin.controller.FlowController").isDebugEnabled());
@@ -89,6 +102,21 @@ class LoggingConfigurationTest {
         assertTrue(Files.exists(logDir.resolve("application.log")));
         assertFalse(content.toString().contains("DEBUG_SHOULD_NOT_BE_WRITTEN"));
         for (int i = 0; i < 128; i++) assertTrue(content.toString().contains("EVENT_" + i + " "));
+    }
+
+    @Test
+    void startupRetentionHonorsAgeAndTotalSizeAtFixedDate() throws Exception {
+        LoggerContext context=configure(true,true);
+        try {
+            var expired=logDir.resolve("2026-04-15.0.log.gz");
+            var overCap=logDir.resolve("2026-05-15.0.log.gz");
+            var newest=logDir.resolve("2026-05-16.0.log.gz");
+            long end=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+            while ((Files.exists(expired)||Files.exists(overCap)) && System.nanoTime()<end) Thread.sleep(10);
+            assertFalse(Files.exists(expired), "31-day archive");
+            assertFalse(Files.exists(overCap), "combined archives exceed 10KB");
+            assertEquals(3000,Files.size(newest));
+        } finally { context.stop(); }
     }
 
     private boolean allMessagesPresent() throws Exception {

@@ -36,12 +36,29 @@ jobs:
         run: |
           python3 scripts/check_release.py
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then python3 scripts/check_release.py "$GITHUB_REF_NAME"; fi
-          for script in panel_install.sh install.sh build_node.sh vite-frontend/public/udp-echo/install-udp-echo.sh; do bash -n "$script"; done
+          for script in tests/compose-health-order.sh panel_install.sh install.sh build_node.sh vite-frontend/public/udp-echo/install-udp-echo.sh; do bash -n "$script"; done
+          sh -n vite-frontend/enable-ipv6.sh
           bash tests/local-install-smoke.sh
           bash tests/online-install-smoke.sh
           bash tests/network-mode-smoke.sh
-      - name: Backend tests
-        run: mvn -B -f springboot-backend/pom.xml test
+          bash tests/deployment-failure-smoke.sh
+      - name: Compose startup order
+        run: |
+          docker pull alpine:3.20
+          bash tests/compose-health-order.sh
+      - name: Backend tests with MySQL 5.7
+        env:
+          DB_HOST: 127.0.0.1
+          DB_USER: fixture
+          DB_PASSWORD: fixture-only-password
+          DB_NAME: flux_r3
+          JWT_SECRET: isolated-ci-jwt-secret-only-for-this-test
+          FLUXCHAIN_INTEGRATION_TESTS: 'true'
+        run: |
+          docker run -d --name flux-ci-db -p 127.0.0.1:3306:3306 -e MYSQL_ROOT_PASSWORD=fixture-root -e MYSQL_DATABASE="$DB_NAME" -e MYSQL_USER="$DB_USER" -e MYSQL_PASSWORD="$DB_PASSWORD" mysql:5.7
+          for i in {1..90}; do docker exec flux-ci-db mysql -h127.0.0.1 -u"$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" -e 'SELECT 1' >/dev/null 2>&1 && break; sleep 1; done
+          docker exec -i flux-ci-db mysql -u"$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" < gost.sql
+          mvn -B -f springboot-backend/pom.xml test
       - name: Frontend production build
         run: |
           corepack enable
@@ -51,10 +68,11 @@ jobs:
       - name: Node probe tests and compile
         working-directory: go-gost
         run: |
-          go test x/socket/probe_context.go x/socket/probe_context_test.go x/socket/probe_dispatch.go x/socket/probe_dispatch_test.go -count=1
+          go test -mod=readonly . -count=1
+          go test -mod=readonly -race github.com/go-gost/x/config github.com/go-gost/x/observer/stats github.com/go-gost/x/limiter/conn/wrapper github.com/go-gost/x/service github.com/go-gost/x/socket github.com/go-gost/x/listener/grpc github.com/go-gost/x/listener/http2 github.com/go-gost/x/listener/http2/h2 -count=1
           go test -mod=readonly github.com/go-gost/x/internal/util/forwardhealth github.com/go-gost/x/internal/util/panelurl github.com/go-gost/x/internal/util/stunprobe github.com/go-gost/x/handler/stunprobe github.com/go-gost/x/connector/relay -count=1
           go test -mod=readonly github.com/go-gost/x/listener/quic -count=1
-          (cd ../vite-frontend/udp-echo && go test main.go main_test.go -count=1)
+          (cd ../vite-frontend/udp-echo && GOOS=linux go test -race ./... -count=1)
           CGO_ENABLED=0 go build -mod=readonly -trimpath -o /tmp/fluxchain-node .
           cd /tmp
           ./fluxchain-node -V
@@ -158,8 +176,7 @@ jobs:
           printf '16366\n16365\n' | sudo env -u PANEL_IPV6 PANEL_IMAGE_MODE=load bash panel_install.sh install
           test "$(cat /proc/sys/net/ipv6/conf/all/forwarding)" = "$ipv6_forward_before"
           test "$(docker network inspect gost-network --format '{{.EnableIPv6}}')" = false
-          cd "$GITHUB_WORKSPACE"
-          python3 scripts/verify_install.py
+          sudo cat -- .initial-admin-password | python3 "$GITHUB_WORKSPACE/scripts/verify_install.py"
       - name: Publish complete release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -168,11 +185,10 @@ jobs:
           version=$(cat VERSION)
           python3 scripts/check_release.py "$GITHUB_REF_NAME"
           release_notes=$(cat <<'EOF'
-          - **节点更新防“更挂”自动回滚**：`install.sh` 更新前先备份旧程序，替换并启动后持续检查服务存活与 `NRestarts == 0`；若替换失败、启动崩溃、发生重启或无法确认健康状态，自动回滚旧版并恢复服务，避免更新导致节点失联。
-          - **面板脚本新增旧版镜像清理**：`panel_install.sh` 菜单新增「5. 清理旧版镜像」、CLI 新增 `panel_install.sh cleanup`，更新完成后支持交互确认或 `PANEL_CLEANUP_OLD_IMAGES=1` 自动清理；仅清理未在使用的严格更低版本及悬空 FluxChain 镜像，保留当前版本、更高版本、`latest` 等非版本标签、正在使用的镜像及全部数据卷，且 Docker 查询失败时立即中止。
-          - **节点与面板通信支持 `https://` / `wss://` 与请求头鉴权**：支持在面板「网站配置」填写 `https://域名`（反向代理自动使用 `wss://` 与 `https://`）；节点与面板默认通过 `X-Node-Secret` 请求头鉴权，避免密钥出现在 URL 与日志中，同时保留对旧版面板的显式兼容选项（`config.json` 中 `"legacy_query_secret": true` 或环境变量 `FLUXCHAIN_LEGACY_QUERY_SECRET=1`，仅限非 TLS），严格校验上报响应长度、限制跨站/降级/非 307·308 及丢鉴权跳转并对异常日志脱敏。
-          - **前端路由懒加载与按需拆包**：页面路由与布局改为 `React.lazy` 按需加载，图表依赖（Recharts/D3）仅在仪表盘页面加载，显著降低登录页首屏体积。
-          - **升级建议**：建议同步更新面板与节点至 v1.1.7；从旧版升级面板后，可直接按提示或在菜单选择清理旧版镜像。
+          - **面板登录与升级**：全新安装会在安装目录生成仅属主可读写的 `.initial-admin-password`，管理员首次登录后须改密。已初始化的管理员保留原凭据，升级后请重新登录。
+          - **流量与配额**：改进流量上报确认、周期重置和 24 小时统计；账号停用或配额收紧时，面板会跟踪规则暂停结果。
+          - **转发链与节点**：改进多节点操作的失败恢复、待办清理和暂停状态下的编辑；节点重连后可继续处理未完成的操作。
+          - **安装与恢复**：改进数据库迁移失败处理、临时口令恢复及离线包新装验收。升级前请备份数据库并保留原安装目录及 `.env`，面板与节点请配套升级至 v1.1.8。
           EOF
           )
           release_notes+=$'\n\n'"[安装与更新说明](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md)"

@@ -4,8 +4,8 @@ import com.admin.common.dto.GostConfigDto;
 import com.admin.common.dto.GostDto;
 import com.admin.common.dto.ForwardTargetHealthConfig;
 import com.admin.entity.Tunnel;
-import com.alibaba.fastjson.JSONArray;
-import com.alibaba.fastjson.JSONObject;
+import com.alibaba.fastjson2.JSONArray;
+import com.alibaba.fastjson2.JSONObject;
 import org.apache.commons.lang3.StringUtils;
 import org.aspectj.apache.bcel.generic.RET;
 
@@ -21,11 +21,19 @@ public class GostUtil {
     }
 
     public static GostDto UpdateLimiters(Long node_id, Long name, String speed) {
+        return WebSocketServer.send_msg(node_id, limiterUpdate(name, speed), "UpdateLimiters");
+    }
+
+    public static String limiterRate(Integer speed) {
+        return java.math.BigDecimal.valueOf(speed / 8.0).setScale(1, java.math.RoundingMode.HALF_UP).toPlainString();
+    }
+
+    static JSONObject limiterUpdate(Long name, String speed) {
         JSONObject data = createLimiterData(name, speed);
         JSONObject req = new JSONObject();
         req.put("limiter", name + "");
         req.put("data", data);
-        return WebSocketServer.send_msg(node_id, req, "UpdateLimiters");
+        return req;
     }
 
     public static GostDto DeleteLimiters(Long node_id, Long name) {
@@ -42,18 +50,23 @@ public class GostUtil {
             JSONObject service = createServiceConfig(name, in_port, limiter, remoteAddr, protocol, fow_type, tunnel, strategy, interfaceName, targetHealthConfig);
             services.add(service);
         }
-        return WebSocketServer.send_msg(node_id, services, "AddService");
+        return WebSocketServer.sendForward(node_id, services, "AddService", limiter, tunnel.getId(), Long.MAX_VALUE);
     }
 
     public static GostDto UpdateService(Long node_id, String name, Integer in_port, Integer limiter, String remoteAddr,
                                         Integer fow_type, Tunnel tunnel, String strategy, String interfaceName, String targetHealthConfig) {
+        return UpdateService(node_id, name, in_port, limiter, remoteAddr, fow_type, tunnel, strategy, interfaceName, targetHealthConfig, Long.MAX_VALUE);
+    }
+
+    public static GostDto UpdateService(Long node_id, String name, Integer in_port, Integer limiter, String remoteAddr,
+                                        Integer fow_type, Tunnel tunnel, String strategy, String interfaceName, String targetHealthConfig, long deadline) {
         JSONArray services = new JSONArray();
         String[] protocols = {"tcp", "udp"};
         for (String protocol : protocols) {
             JSONObject service = createServiceConfig(name, in_port, limiter, remoteAddr, protocol, fow_type, tunnel, strategy, interfaceName, targetHealthConfig);
             services.add(service);
         }
-        return WebSocketServer.send_msg(node_id, services, "UpdateService");
+        return WebSocketServer.sendForward(node_id, services, "UpdateService", limiter, tunnel.getId(), deadline);
     }
 
     public static GostDto DeleteService(Long node_id, String name) {
@@ -120,12 +133,17 @@ public class GostUtil {
     }
 
     public static GostDto ResumeService(Long node_id, String name) {
+        return ResumeService(node_id, name, null, null);
+    }
+
+    public static GostDto ResumeService(Long node_id, String name, Integer limiter, Long tunnelId) {
         JSONObject data = new JSONObject();
         JSONArray services = new JSONArray();
         services.add(name + "_tcp");
         services.add(name + "_udp");
         data.put("services", services);
-        return WebSocketServer.send_msg(node_id, data, "ResumeService");
+        if (tunnelId != null) data.put("limiter", Objects.toString(limiter, ""));
+        return WebSocketServer.sendForward(node_id, data, "ResumeService", limiter, tunnelId, Long.MAX_VALUE);
     }
 
     public static GostDto PauseRemoteService(Long node_id, String name) {
@@ -419,17 +437,13 @@ public class GostUtil {
         return WebSocketServer.send_msg(nodeId, data, "DeleteService");
     }
 
-    public static GostDto AddChainForwardServices(Long nodeId, String serviceName, Integer port, String host, Integer targetPort, String chainName, boolean update) {
-        return WebSocketServer.send_msg(nodeId,
-                buildChainForwardServices(serviceName, port, host, targetPort, chainName, null, null),
-                update ? "UpdateService" : "AddService");
-    }
-
-    public static GostDto AddSplitChainForwardServices(Long nodeId, String serviceName, Integer port, String host,
-            Integer targetPort, String tcpChainName, String udpHost, Integer udpPort, boolean update) {
-        return WebSocketServer.send_msg(nodeId,
-                buildChainForwardServices(serviceName, port, host, targetPort, tcpChainName, udpHost, udpPort),
-                update ? "UpdateService" : "AddService");
+    public static GostDto AddChainForwardServices(Long nodeId, String serviceName, Integer port, String host,
+            Integer targetPort, String chainName, String udpHost, Integer udpPort, boolean update, boolean paused) {
+        JSONArray services = buildChainForwardServices(serviceName, port, host, targetPort, chainName, udpHost, udpPort);
+        if (paused) {
+            for (int i = 0; i < services.size(); i++) services.getJSONObject(i).put("metadata", java.util.Map.of("paused", true));
+        }
+        return WebSocketServer.send_msg(nodeId, services, update ? "UpdateService" : "AddService", paused ? "pausedIngress" : null);
     }
 
     public static GostDto AddPlainUdpStage(Long nodeId, String serviceName, Integer port, String host, Integer targetPort) {

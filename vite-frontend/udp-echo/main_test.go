@@ -1,14 +1,20 @@
+//go:build linux
+
 package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"net"
 	"net/netip"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func buildSignedPacket(magic string, ts int64, key []byte) []byte {
@@ -148,6 +154,70 @@ func TestParsePort(t *testing.T) {
 	for _, bad := range []string{"0", "65536", "-1", "abc"} {
 		if _, err := parsePort(bad); err == nil {
 			t.Fatalf("expected parsePort(%q) to fail", bad)
+		}
+	}
+}
+
+func TestWildcardRepliesUseContactedAddress(t *testing.T) {
+	key := bytes.Repeat([]byte{0xab}, sha256.Size)
+	for _, tc := range []struct{ network, bind, target string }{
+		{"udp4", "0.0.0.0:0", "127.0.0.2"},
+		{"udp6", "[::]:0", "::1"},
+		{"udp", "[::]:0", "127.0.0.2"},
+	} {
+		t.Run(tc.network, func(t *testing.T) {
+			cfg := net.ListenConfig{Control: enablePacketInfo}
+			server, err := cfg.ListenPacket(context.Background(), tc.network, tc.bind)
+			if tc.network != "udp4" && (errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EADDRNOTAVAIL)) {
+				t.Skip("IPv6 is unavailable")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+			go serve(server.(*net.UDPConn), key)
+			host := net.ParseIP(tc.target)
+			protocol := "udp4"
+			if host.To4() == nil {
+				protocol = "udp6"
+			}
+			client, err := net.ListenUDP(protocol, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			target := &net.UDPAddr{IP: host, Port: server.LocalAddr().(*net.UDPAddr).Port}
+			if _, err = client.WriteToUDP(buildSignedPacket(requestMagic, time.Now().Unix(), key), target); err != nil {
+				t.Fatal(err)
+			}
+			client.SetReadDeadline(time.Now().Add(time.Second))
+			var reply [packetLen]byte
+			n, from, err := client.ReadFromUDP(reply[:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n != packetLen || string(reply[:magicLen]) != replyMagic || !from.IP.Equal(host) {
+				t.Fatalf("reply from %v, length %d", from, n)
+			}
+		})
+	}
+}
+
+func TestIPv6ReplyInterfaceScope(t *testing.T) {
+	for _, tc := range []struct {
+		ip    string
+		iface uint32
+	}{{"fe80::1", 7}, {"2001:db8::1", 0}, {"::1", 0}} {
+		raw := make([]byte, syscall.CmsgSpace(20))
+		header := (*syscall.Cmsghdr)(unsafe.Pointer(&raw[0]))
+		header.Level = syscall.IPPROTO_IPV6
+		header.Type = syscall.IPV6_PKTINFO
+		header.SetLen(syscall.CmsgLen(20))
+		data := raw[syscall.CmsgLen(0):]
+		copy(data, net.ParseIP(tc.ip).To16())
+		binary.NativeEndian.PutUint32(data[16:], 7)
+		if reply := replyControl(raw, false); len(reply) == 0 || binary.NativeEndian.Uint32(data[16:]) != tc.iface {
+			t.Fatal(tc)
 		}
 	}
 }

@@ -1,15 +1,16 @@
+import { useSiteName } from "@/config/use-site-name";
 import React from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Button } from "@heroui/button";
 
 import { Logo } from '@/components/icons';
-import { siteConfig } from '@/config/site';
 
 export default function H5SimpleLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
+  const siteName = useSiteName();
   const navigate = useNavigate();
   const location = useLocation();
   
@@ -44,7 +45,7 @@ export default function H5SimpleLayout({
             </svg>
           </Button>
           <Logo size={20} />
-          <h1 className="text-sm font-bold text-foreground">{siteConfig.name}</h1>
+          <h1 className="text-sm font-bold text-foreground">{siteName}</h1>
         </div>
 
         <div className="flex items-center gap-2">

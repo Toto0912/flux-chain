@@ -23,9 +23,10 @@ public class ViteConfigController extends BaseController {
 
     /**
      * 获取所有网站配置
-     * 前端无需权限即可访问，用于获取网站基本信息
+     * 管理员配置页面使用
      */
     @LogAnnotation
+    @RequireRole
     @PostMapping("/list")
     public R getConfigs() {
         return viteConfigService.getConfigs();
@@ -38,8 +39,8 @@ public class ViteConfigController extends BaseController {
     @LogAnnotation
     @PostMapping("/get")
     public R getConfigByName(@RequestBody Map<String, Object> params) {
-        String name = params.get("name").toString();
-        return viteConfigService.getConfigByName(name);
+        if (!"app_name".equals(params.get("name"))) return R.err(403, "此配置项不公开");
+        return viteConfigService.getConfigByName("app_name");
     }
 
     /**

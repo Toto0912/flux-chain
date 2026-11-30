@@ -3,10 +3,21 @@
 set -euo pipefail
 # The bundled Windows Git Bash omits chmod/install; Windows permissions are not
 # part of these mocked command-flow tests. Linux uses the real coreutils.
-if [[ "$OSTYPE" == msys* ]]; then
+if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; then
   if ! command -v chmod >/dev/null; then chmod() { :; }; export -f chmod; fi
+  if ! command -v ln >/dev/null; then
+    ln() {
+      [[ "$1" == -- ]] && shift
+      "${PYTHON:-python3}" -c 'import os, sys; os.link(sys.argv[1], sys.argv[2])' "$@"
+    }
+    export -f ln
+  fi
   if ! command -v install >/dev/null; then
-    install() { [[ "${1:-}" == -m ]] && shift 2; cp "$@"; }
+    install() {
+      if [[ "$1" == -d ]]; then shift; [[ "$1" == -m ]] && shift 2; mkdir -p -- "$@"; return; fi
+      [[ "$1" == -m ]] && shift 2
+      cp -- "$@"
+    }
     export -f install
   fi
 fi
@@ -23,6 +34,8 @@ cat > "$TEST_TMP/bin/docker" <<'MOCK'
 #!/bin/bash
 printf '%s\n' "$*" >> "$TEST_TMP/docker.calls"
 case "$*" in
+  "compose up --help") echo '--pull policy' ;;
+  "exec gost-mysql sh -c "*mysqldump*) echo '-- Dump completed on fixture' ;;
   "volume inspect mysql_data") exit 1 ;;
   "network inspect gost-network "*) exit 1 ;;
   "compose build backend frontend") exit "${MOCK_BUILD_FAIL:-0}" ;;
@@ -31,25 +44,25 @@ case "$*" in
     if [[ "${MOCK_DB_READY_FAIL:-0}" == 1 && "$*" == *State.Status* ]]; then echo exited; else echo healthy; fi ;;
   "exec gost-mysql sh -c "*) exit "${MOCK_DB_READY_FAIL:-0}" ;;
   "exec springboot-backend env") printf 'DB_NAME=test_db\nDB_USER=test_user\nDB_PASSWORD=test_password\nDB_HOST=mysql\n' ;;
-  "exec -i gost-mysql mysql "*) cat > "$TEST_TMP/migration.sql"; exit "${MOCK_MIGRATION_FAIL:-0}" ;;
+  "exec -i gost-mysql sh -c "*) cat > "$TEST_TMP/migration.sql"; exit "${MOCK_MIGRATION_FAIL:-0}" ;;
   "ps -a -q")
     [[ "${MOCK_PS_FAIL:-0}" == 1 ]] && exit 1
     [[ "${MOCK_IMAGES:-0}" == 1 ]] && printf 'cid_active\n'
     ;;
   "inspect --format "*)
     [[ "${MOCK_INSPECT_FAIL:-0}" == 1 ]] && exit 1
-    [[ "${MOCK_IMAGES:-0}" == 1 ]] && printf 'sha256:active117\n'
+    [[ "${MOCK_IMAGES:-0}" == 1 ]] && printf 'sha256:active118\n'
     ;;
   "images --no-trunc --format "*)
     [[ "${MOCK_IMAGES_FAIL:-0}" == 1 ]] && exit 1
     if [[ "${MOCK_IMAGES:-0}" == 1 ]]; then
-      printf 'ghcr.io/toto0912/flux-chain-backend\t1.1.7\tsha256:active117\n'
-      printf 'ghcr.io/toto0912/flux-chain-backend\t1.1.7-rc.1\tsha256:old117rc1\n'
+      printf 'ghcr.io/toto0912/flux-chain-backend\t1.1.8\tsha256:active118\n'
+      printf 'ghcr.io/toto0912/flux-chain-backend\t1.1.8-rc.1\tsha256:old118rc1\n'
       printf 'ghcr.io/toto0912/flux-chain-backend\t1.1.6\tsha256:old116\n'
       printf 'ghcr.io/toto0912/flux-chain-backend\t1.1.5\tsha256:old115\n'
       printf 'ghcr.io/toto0912/flux-chain-backend\tv1.1.4\tsha256:old114\n'
       printf 'ghcr.io/toto0912/flux-chain-backend\t1.1.6-rc1\tsha256:oldrc1\n'
-      printf 'ghcr.io/toto0912/flux-chain-backend\t1.1.8\tsha256:newer118\n'
+      printf 'ghcr.io/toto0912/flux-chain-backend\t1.1.9\tsha256:newer119\n'
       printf 'ghcr.io/toto0912/flux-chain-backend\tlatest\tsha256:latesttag\n'
       printf 'ghcr.io/toto0912/flux-chain-frontend\t<none>\tsha256:danglingfe\n'
       printf 'nginx\tlatest\tsha256:nginx1\n'
@@ -66,7 +79,8 @@ printf '#!/bin/bash\nexit 0\n' > "$TEST_TMP/bin/sleep"
 printf '#!/bin/bash\necho "UNEXPECTED NETWORK COMMAND" >&2\nexit 99\n' > "$TEST_TMP/bin/curl"
 cp "$TEST_TMP/bin/curl" "$TEST_TMP/bin/wget"
 for mock in "$TEST_TMP/bin/"*; do
-  sed -i "1c#!$BASH" "$mock"
+  { printf '#!%s\n' "$BASH"; tail -n +2 "$mock"; } > "$mock.new"
+  mv "$mock.new" "$mock"
 done
 chmod +x "$TEST_TMP/bin/"*
 export PATH="$TEST_TMP/bin:$PATH" PANEL_IPV6=0 PANEL_IMAGE_MODE=build
@@ -77,18 +91,18 @@ printf '17000\n17001\n' | "$BASH" "$TEST_TMP/package/panel_install.sh" install >
 test -s "$TEST_TMP/package/.env"
 cmp "$ROOT/docker-compose-v4.yml" "$TEST_TMP/package/docker-compose.yml"
 grep -q '^compose build backend frontend$' "$TEST_TMP/docker.calls"
-grep -q '^compose up -d --no-build --pull never --force-recreate$' "$TEST_TMP/docker.calls"
+grep -q '^compose up -d --no-deps --no-build --pull never --force-recreate backend frontend$' "$TEST_TMP/docker.calls"
 cp "$TEST_TMP/package/.env" "$TEST_TMP/env.before"
 grep -q '^compose up -d --no-build --pull never mysql$' "$TEST_TMP/docker.calls"
 grep -q 'CREATE TABLE IF NOT EXISTS `forward_chain`' "$TEST_TMP/migration.sql"
-python3 - "$TEST_TMP/docker.calls" <<'PY'
+"${PYTHON:-python3}" - "$TEST_TMP/docker.calls" <<'PY'
 from pathlib import Path
 import sys
 calls=Path(sys.argv[1]).read_text().splitlines()
 start=calls.index('compose up -d --no-build --pull never mysql')
-migration=next(i for i,c in enumerate(calls) if c.startswith('exec -i gost-mysql mysql '))
-application=calls.index('compose up -d --no-build --pull never --force-recreate')
-assert start < migration < application
+migration=next(i for i,c in enumerate(calls) if c.startswith('exec -i gost-mysql sh -c '))
+application=calls.index('compose up -d --no-deps --no-build --pull never --force-recreate backend frontend')
+if not start < migration < application: raise SystemExit("invalid deployment order")
 PY
 echo 'PASS first install migrates the initialized database before starting the panel'
 
@@ -101,7 +115,7 @@ for failure in readiness migration; do
   else
     if printf '17002\n17003\n' | MOCK_MIGRATION_FAIL=7 "$BASH" "$TEST_TMP/$failure/panel_install.sh" install > "$TEST_TMP/$failure.out" 2>&1; then echo 'FAIL expected migration error'; exit 1; fi
   fi
-  ! grep -q '^compose up -d --no-build --pull never --force-recreate$' "$TEST_TMP/docker.calls"
+  ! grep -q '^compose up -d --no-deps --no-build --pull never --force-recreate backend frontend$' "$TEST_TMP/docker.calls"
 done
 echo 'PASS database initialization/migration errors prevent panel startup'
 
@@ -111,20 +125,32 @@ echo 'PASS database initialization/migration errors prevent panel startup'
 cmp "$TEST_TMP/env.before" "$TEST_TMP/package/.env"
 grep -q 'CREATE TABLE IF NOT EXISTS `forward_chain`' "$TEST_TMP/migration.sql"
 ! grep -Eq '^compose (down|pull)' "$TEST_TMP/docker.calls"
-echo 'PASS update preserves credentials/volumes and applies local migration'
+"${PYTHON:-python3}" - "$TEST_TMP/docker.calls" <<'PY'
+from pathlib import Path
+import sys
+calls=Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+points=[next(i for i,c in enumerate(calls) if part in c) for part in
+        ["compose build backend frontend","compose stop backend","mysqldump ","exec -i gost-mysql","--force-recreate backend frontend"]]
+if points != sorted(points): raise SystemExit("Unsafe update order")
+PY
+: > "$TEST_TMP/docker.calls"
+if MOCK_MIGRATION_FAIL=1 "$BASH" "$TEST_TMP/package/panel_install.sh" update; then echo 'expected update migration failure'; exit 1; fi
+if grep -q -- '--force-recreate backend frontend' "$TEST_TMP/docker.calls"; then echo 'backend started after failed migration'; exit 1; fi
+cmp "$TEST_TMP/env.before" "$TEST_TMP/package/.env"
+echo 'PASS update preserves credentials and backups, failed migration leaves application stopped'
 
 # Panel cleanup removes strictly older FluxChain images and preserves newer/latest/active/unrelated images.
 : > "$TEST_TMP/docker.calls"
 MOCK_IMAGES=1 "$BASH" "$TEST_TMP/package/panel_install.sh" cleanup > "$TEST_TMP/cleanup.out"
-grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1.1.7-rc.1$' "$TEST_TMP/docker.calls"
+grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1.1.8-rc.1$' "$TEST_TMP/docker.calls"
 grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1.1.6$' "$TEST_TMP/docker.calls"
 grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1.1.5$' "$TEST_TMP/docker.calls"
 grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:v1.1.4$' "$TEST_TMP/docker.calls"
 grep -q '^rmi ghcr.io/toto0912/flux-chain-backend:1.1.6-rc1$' "$TEST_TMP/docker.calls"
 grep -q '^rmi sha256:danglingfe$' "$TEST_TMP/docker.calls"
 grep -q '^rmi sha256:danglingoci$' "$TEST_TMP/docker.calls"
-! grep -q ':1.1.7$' "$TEST_TMP/docker.calls"
-! grep -q '1.1.8' "$TEST_TMP/docker.calls"
+! grep -q ':1.1.8$' "$TEST_TMP/docker.calls"
+! grep -q '1.1.9' "$TEST_TMP/docker.calls"
 ! grep -q 'latest' "$TEST_TMP/docker.calls"
 ! grep -q 'nginx' "$TEST_TMP/docker.calls"
 ! grep -q 'volume' "$TEST_TMP/docker.calls"

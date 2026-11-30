@@ -10,7 +10,7 @@ spring:
       max-lifetime: 500000
       connection-timeout: 30000
       idle-timeout: 600000
-      max-pool-size: 20
+      maximum-pool-size: ${DB_POOL_MAX:10}
       minimum-idle: 5
       pool-name: HikariCP
       auto-commit: true
@@ -26,7 +26,8 @@ server:
   port: 6365
   tomcat:
     uri-encoding: UTF-8
-    max-thread: 800
+    threads:
+      max: ${TOMCAT_THREADS_MAX:200}
     max-connections: 2000
   shutdown: graceful
   error:

@@ -1,7 +1,7 @@
 package com.admin.common.dto;
 
-import com.alibaba.fastjson.JSON;
-import com.alibaba.fastjson.JSONObject;
+import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONObject;
 import lombok.Data;
 
 import java.util.Arrays;
@@ -35,19 +35,19 @@ public class ForwardTargetHealthConfig {
     public static ForwardTargetHealthConfig validate(ForwardTargetHealthConfig settings, String destinations, String strategy) {
         if (settings == null || !Boolean.TRUE.equals(settings.enabled)) {
             if ("latency".equals(strategy)) {
-                throw new IllegalArgumentException("最低延迟策略需要启用目标健康检查");
+                throw new com.admin.common.exception.ForwardValidationException("最低延迟策略需要启用目标健康检查");
             }
             return null;
         }
 
         List<String> targets = targetList(destinations);
         if (targets.size() < 2 || targets.stream().distinct().count() != targets.size()) {
-            throw new IllegalArgumentException("目标健康检查需要至少两个不同的转发目标");
+            throw new com.admin.common.exception.ForwardValidationException("目标健康检查需要至少两个不同的转发目标");
         }
         targets.forEach(ForwardTargetHealthConfig::validateAddress);
         if (strategy != null && !strategy.isBlank() &&
                 !List.of("fifo", "round", "rand", "hash", "latency").contains(strategy)) {
-            throw new IllegalArgumentException("目标健康检查不支持当前负载策略");
+            throw new com.admin.common.exception.ForwardValidationException("目标健康检查不支持当前负载策略");
         }
 
         ForwardTargetHealthConfig normalized = new ForwardTargetHealthConfig();
@@ -55,10 +55,10 @@ public class ForwardTargetHealthConfig {
         normalized.tcp = !Boolean.FALSE.equals(settings.tcp);
         normalized.udpMode = Objects.toString(settings.udpMode, "off");
         if (!List.of("off", "echo", GOOGLE_STUN, FIXED_ECHO).contains(normalized.udpMode)) {
-            throw new IllegalArgumentException("UDP 探测方式无效");
+            throw new com.admin.common.exception.ForwardValidationException("UDP 探测方式无效");
         }
         if (!normalized.tcp && "off".equals(normalized.udpMode)) {
-            throw new IllegalArgumentException("请至少启用一种探测方式");
+            throw new com.admin.common.exception.ForwardValidationException("请至少启用一种探测方式");
         }
         normalized.intervalSeconds = inRange(settings.intervalSeconds, 300, 5, 3600, "探测间隔（秒）");
         normalized.timeoutSeconds = inRange(settings.timeoutSeconds, 3, 1, 5, "单次探测超时（秒）");
@@ -74,8 +74,7 @@ public class ForwardTargetHealthConfig {
                 String probeAddress = settings.udpTargets.get(target);
                 if (probeAddress != null && !probeAddress.isBlank()) {
                     probeAddress = probeAddress.trim();
-                    validateAddress(probeAddress);
-                    normalized.udpTargets.put(target, probeAddress);
+                    normalized.udpTargets.put(target, validateAddress(probeAddress));
                 }
             }
         }
@@ -128,27 +127,15 @@ public class ForwardTargetHealthConfig {
     private static int inRange(Integer value, int fallback, int minimum, int maximum, String label) {
         int result = value == null ? fallback : value;
         if (result < minimum || result > maximum) {
-            throw new IllegalArgumentException(label + "必须在 " + minimum + " 到 " + maximum + " 之间");
+            throw new com.admin.common.exception.ForwardValidationException(label + "必须在 " + minimum + " 到 " + maximum + " 之间");
         }
         return result;
     }
 
-    private static void validateAddress(String address) {
+    private static String validateAddress(String address) {
         if (address.length() > MAX_ADDRESS_LENGTH) {
-            throw new IllegalArgumentException("单个探测地址不能超过 " + MAX_ADDRESS_LENGTH + " 个字符");
+            throw new com.admin.common.exception.ForwardValidationException("单个探测地址不能超过 " + MAX_ADDRESS_LENGTH + " 个字符");
         }
-        int separator = address.lastIndexOf(':');
-        if (separator > 0 && address.chars().noneMatch(Character::isWhitespace)) {
-            String host = address.substring(0, separator);
-            if (!host.contains(":") || (host.startsWith("[") && host.endsWith("]"))) {
-                try {
-                    int port = Integer.parseInt(address.substring(separator + 1));
-                    if (port >= 1 && port <= 65535) return;
-                } catch (NumberFormatException ignored) {
-                    // Report a uniform error for malformed hosts and ports.
-                }
-            }
-        }
-        throw new IllegalArgumentException("目标探测地址无效：" + address);
+        return com.admin.common.utils.ForwardDestination.normalize(address);
     }
 }

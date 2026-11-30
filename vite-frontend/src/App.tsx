@@ -1,7 +1,7 @@
 import { Route, Routes, useNavigate } from "react-router-dom";
 import { Suspense, lazy, useEffect, useState } from "react";
 
-import { isLoggedIn } from "@/utils/auth";
+import { isLoggedIn, isAdmin as tokenIsAdmin } from "@/utils/auth";
 import { siteConfig, getCachedConfig } from "@/config/site";
 
 const IndexPage = lazy(() => import("@/pages/index"));
@@ -70,7 +70,7 @@ const useH5Mode = () => {
 // 简化的路由保护组件 - 使用 React Router 导航避免循环
 const ProtectedRoute = ({ children, useSimpleLayout = false, skipLayout = false, adminOnly = false }: { children: React.ReactNode, useSimpleLayout?: boolean, skipLayout?: boolean, adminOnly?: boolean }) => {
   const authenticated = isLoggedIn();
-  const isAdmin = localStorage.getItem("role_id") === "0";
+  const isAdmin = tokenIsAdmin();
   const isH5 = useH5Mode();
   const navigate = useNavigate();
   
@@ -198,7 +198,7 @@ function App() {
       <Route 
         path="/tunnel" 
         element={
-          <ProtectedRoute>
+          <ProtectedRoute adminOnly>
             <TunnelPage />
           </ProtectedRoute>
         } 
@@ -206,7 +206,7 @@ function App() {
       <Route 
         path="/node" 
         element={
-          <ProtectedRoute>
+          <ProtectedRoute adminOnly>
             <NodePage />
           </ProtectedRoute>
         } 
@@ -214,7 +214,7 @@ function App() {
       <Route 
         path="/user" 
         element={
-          <ProtectedRoute useSimpleLayout={true}>
+          <ProtectedRoute adminOnly useSimpleLayout={true}>
             <UserPage />
           </ProtectedRoute>
         } 
@@ -230,7 +230,7 @@ function App() {
       <Route 
         path="/limit" 
         element={
-          <ProtectedRoute useSimpleLayout={true}>
+          <ProtectedRoute adminOnly useSimpleLayout={true}>
             <LimitPage />
           </ProtectedRoute>
         } 
@@ -238,7 +238,7 @@ function App() {
       <Route 
         path="/config" 
         element={
-          <ProtectedRoute useSimpleLayout={true}>
+          <ProtectedRoute adminOnly useSimpleLayout={true}>
             <ConfigPage />
           </ProtectedRoute>
         } 

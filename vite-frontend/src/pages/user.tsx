@@ -1,4 +1,13 @@
-import { useState, useEffect } from 'react';
+import { CalendarDate } from '@internationalized/date';
+import { localEndOfDay } from '@/utils/fields';
+
+type ExpiryForm<T> = Omit<T, 'expTime'> & { expTime: CalendarDate | null };
+function calendarDate(value?: number) {
+  if (value === undefined) return null;
+  const d = new Date(value);
+  return value && Number.isFinite(d.getTime()) && d.getFullYear() >= 1 && d.getFullYear() <= 9999 ? new CalendarDate(d.getFullYear(), d.getMonth()+1, d.getDate()) : null;
+}
+import { useState, useEffect, useRef } from 'react';
 import { Button } from "@heroui/button";
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Input } from "@heroui/input";
@@ -32,8 +41,7 @@ import {
   UserTunnel, 
   UserTunnelForm, 
   Tunnel, 
-  SpeedLimit, 
-  Pagination as PaginationType 
+  SpeedLimit
 } from '@/types';
 import {
   getAllUsers,
@@ -45,11 +53,13 @@ import {
   getUserTunnelList,
   removeUserTunnel,
   updateUserTunnel,
+  retryGrantSpeed,
+  type GrantSpeedSync,
   getSpeedLimitList,
   resetUserFlow
 } from '@/api';
 import { SearchIcon, EditIcon, DeleteIcon, UserIcon, SettingsIcon } from '@/components/icons';
-import { parseDate } from "@internationalized/date";
+
 
 
 // 工具函数
@@ -107,16 +117,12 @@ export default function UserPage() {
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(false);
   const [searchKeyword, setSearchKeyword] = useState('');
-  const [pagination, setPagination] = useState<PaginationType>({
-    current: 1,
-    size: 10,
-    total: 0
-  });
+  const visibleUsers = users.filter(user => user.user.toLowerCase().includes(searchKeyword.trim().toLowerCase()));
 
   // 用户表单相关状态
   const { isOpen: isUserModalOpen, onOpen: onUserModalOpen, onClose: onUserModalClose } = useDisclosure();
   const [isEdit, setIsEdit] = useState(false);
-  const [userForm, setUserForm] = useState<UserForm>({
+  const [userForm, setUserForm] = useState<ExpiryForm<UserForm>>({
     user: '',
     pwd: '',
     status: 1,
@@ -134,7 +140,7 @@ export default function UserPage() {
   const [tunnelListLoading, setTunnelListLoading] = useState(false);  
   
   // 分配新隧道权限相关状态
-  const [tunnelForm, setTunnelForm] = useState<UserTunnelForm>({
+  const [tunnelForm, setTunnelForm] = useState<ExpiryForm<UserTunnelForm>>({
     tunnelId: null,
     flow: 100,
     num: 10,
@@ -146,7 +152,10 @@ export default function UserPage() {
 
   // 编辑隧道权限相关状态
   const { isOpen: isEditTunnelModalOpen, onOpen: onEditTunnelModalOpen, onClose: onEditTunnelModalClose } = useDisclosure();
-  const [editTunnelForm, setEditTunnelForm] = useState<UserTunnel | null>(null);
+  const [editTunnelForm, setEditTunnelForm] = useState<ExpiryForm<UserTunnel> | null>(null);
+  const editSession = useRef<{id: number} | null>(null);
+  useEffect(() => () => { editSession.current = null; }, []);
+  const [speedSync, setSpeedSync] = useState<GrantSpeedSync | null>(null);
   const [editTunnelLoading, setEditTunnelLoading] = useState(false);
 
   // 删除确认相关状态
@@ -176,21 +185,16 @@ export default function UserPage() {
     loadUsers();
     loadTunnels();
     loadSpeedLimits();
-  }, [pagination.current, pagination.size, searchKeyword]);
+  }, []);
 
   // 数据加载函数
   const loadUsers = async () => {
     setLoading(true);
     try {
-      const response = await getAllUsers({
-        current: pagination.current,
-        size: pagination.size,
-        keyword: searchKeyword
-      });
+      const response = await getAllUsers();
       
       if (response.code === 0) {
-        const data = response.data || {};
-        setUsers(data || []);
+        setUsers(Array.isArray(response.data) ? response.data : []);
       } else {
         toast.error(response.msg || '获取用户列表失败');
       }
@@ -240,10 +244,6 @@ export default function UserPage() {
   };
 
   // 用户管理操作
-  const handleSearch = () => {
-    setPagination(prev => ({ ...prev, current: 1 }));
-    loadUsers();
-  };
 
   const handleAdd = () => {
     setIsEdit(false);
@@ -269,7 +269,7 @@ export default function UserPage() {
       status: user.status,
       flow: user.flow,
       num: user.num,
-      expTime: user.expTime ? new Date(user.expTime) : null,
+      expTime: calendarDate(user.expTime),
       flowResetTime: user.flowResetTime ?? 0
     });
     onUserModalOpen();
@@ -308,7 +308,7 @@ export default function UserPage() {
     try {
       const submitData: any = {
         ...userForm,
-        expTime: userForm.expTime.getTime()
+        expTime: localEndOfDay(userForm.expTime)
       };
 
       if (isEdit && !submitData.pwd) {
@@ -359,7 +359,7 @@ export default function UserPage() {
         tunnelId: tunnelForm.tunnelId,
         flow: tunnelForm.flow,
         num: tunnelForm.num,
-        expTime: tunnelForm.expTime.getTime(),
+        expTime: localEndOfDay(tunnelForm.expTime),
         flowResetTime: tunnelForm.flowResetTime,
         speedId: tunnelForm.speedId
       });
@@ -386,15 +386,42 @@ export default function UserPage() {
   };
 
   const handleEditTunnel = (userTunnel: UserTunnel) => {
+    editSession.current = { id: userTunnel.id };
+    setEditTunnelLoading(false);
+    setSpeedSync(null);
     setEditTunnelForm({
       ...userTunnel,
-      expTime: userTunnel.expTime
+      expTime: calendarDate(userTunnel.expTime)
     });
     onEditTunnelModalOpen();
   };
 
+  const closeGrantEditor = () => {
+    editSession.current = null;
+    setEditTunnelLoading(false);
+    onEditTunnelModalClose();
+  };
+
+  const handleRetrySpeed = async () => {
+    const session = editSession.current;
+    if (!editTunnelForm || !session || session.id !== editTunnelForm.id || editTunnelLoading) return;
+    setEditTunnelLoading(true);
+    try {
+      const response = await retryGrantSpeed(editTunnelForm.id, speedSync?.pending.length ? speedSync.pending : undefined);
+      if (editSession.current !== session) return;
+      if ((response.code === 0 || response.code === 1) && response.data) setSpeedSync(response.data);
+      else toast.error(response.msg || '限速同步失败');
+    } catch {
+      if (editSession.current === session) toast.error('限速同步失败');
+    } finally {
+      if (editSession.current === session) setEditTunnelLoading(false);
+    }
+  };
+
   const handleUpdateTunnel = async () => {
-    if (!editTunnelForm) return;
+    const session = editSession.current;
+    if (!editTunnelForm || !session || session.id !== editTunnelForm.id || editTunnelLoading) return;
+    if (!editTunnelForm.expTime) { toast.error('请选择到期日期'); return; }
 
     setEditTunnelLoading(true);
     try {
@@ -402,15 +429,20 @@ export default function UserPage() {
         id: editTunnelForm.id,
         flow: editTunnelForm.flow,
         num: editTunnelForm.num,
-        expTime: editTunnelForm.expTime,
+        expTime: localEndOfDay(editTunnelForm.expTime),
         flowResetTime: editTunnelForm.flowResetTime,
         speedId: editTunnelForm.speedId,
         status: editTunnelForm.status
       });
 
-      if (response.code === 0) {
-        toast.success('更新成功');
-        onEditTunnelModalClose();
+      if (editSession.current !== session) return;
+      if (response.code === 0 || response.code === 1) {
+        if (response.data && typeof response.data === 'object' && 'pending' in response.data) {
+          setSpeedSync(response.data as GrantSpeedSync);
+        } else {
+          toast.success('授权配置已保存');
+          closeGrantEditor();
+        }
         if (currentUser) {
           loadUserTunnels(currentUser.id);
         }
@@ -418,9 +450,9 @@ export default function UserPage() {
         toast.error(response.msg || '更新失败');
       }
     } catch (error) {
-      toast.error('更新失败');
+      if (editSession.current === session) toast.error('更新失败');
     } finally {
-      setEditTunnelLoading(false);
+      if (editSession.current === session) setEditTunnelLoading(false);
     }
   };
 
@@ -541,7 +573,6 @@ export default function UserPage() {
               onChange={(e) => setSearchKeyword(e.target.value)}
               placeholder="搜索用户名"
               startContent={<SearchIcon className="w-4 h-4 text-default-400" />}
-              onKeyDown={(e) => e.key === 'Enter' && handleSearch()}
               className="flex-1"
               classNames={{
                 base: "bg-default-100",
@@ -549,15 +580,6 @@ export default function UserPage() {
                 inputWrapper: "bg-default-100 border-2 border-default-200 hover:border-default-300 focus-within:border-primary data-[hover=true]:border-default-300"
               }}
             />
-            <Button
-              onClick={handleSearch}
-              variant="solid"
-              color="primary"
-              isIconOnly
-              className="min-h-10 w-10"
-            >
-              <SearchIcon className="w-4 h-4" />
-            </Button>
           </div>
           
           <Button
@@ -579,7 +601,7 @@ export default function UserPage() {
             <span className="text-default-600">正在加载...</span>
           </div>
         </div>
-      ) : users.length === 0 ? (
+      ) : visibleUsers.length === 0 ? (
         <Card className="shadow-sm border border-gray-200 dark:border-gray-700">
           <CardBody className="text-center py-16">
             <div className="flex flex-col items-center gap-4">
@@ -595,7 +617,7 @@ export default function UserPage() {
         </Card>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
-          {users.map((user) => {
+          {visibleUsers.map((user) => {
             const userStatus = getUserStatus(user);
             const expStatus = user.expTime ? getExpireStatus(user.expTime) : null;
             const usedFlow = calculateUserTotalUsedFlow(user);
@@ -815,15 +837,8 @@ export default function UserPage() {
               </Select>
               <DatePicker
                 label="过期时间"
-                value={userForm.expTime ? parseDate(userForm.expTime.toISOString().split('T')[0]) as any : null}
-                onChange={(date) => {
-                  if (date) {
-                    const jsDate = new Date(date.year, date.month - 1, date.day, 23, 59, 59);
-                    setUserForm(prev => ({ ...prev, expTime: jsDate }));
-                  } else {
-                    setUserForm(prev => ({ ...prev, expTime: null }));
-                  }
-                }}
+                value={userForm.expTime as any}
+                    onChange={date => setUserForm(prev => ({ ...prev, expTime: date ? new CalendarDate(date.year, date.month, date.day) : null }))}
                 isRequired
                 showMonthAndYearPickers
                 className="cursor-pointer"
@@ -959,15 +974,8 @@ export default function UserPage() {
                     
                     <DatePicker
                       label="到期时间"
-                      value={tunnelForm.expTime ? parseDate(tunnelForm.expTime.toISOString().split('T')[0]) as any : null}
-                      onChange={(date) => {
-                        if (date) {
-                          const jsDate = new Date(date.year, date.month - 1, date.day, 23, 59, 59);
-                          setTunnelForm(prev => ({ ...prev, expTime: jsDate }));
-                        } else {
-                          setTunnelForm(prev => ({ ...prev, expTime: null }));
-                        }
-                      }}
+                      value={tunnelForm.expTime as any}
+                    onChange={date => setTunnelForm(prev => ({ ...prev, expTime: date ? new CalendarDate(date.year, date.month, date.day) : null }))}
                       showMonthAndYearPickers
                       className="cursor-pointer"
                     />
@@ -1099,7 +1107,7 @@ export default function UserPage() {
       {/* 编辑隧道权限模态框 */}
       <Modal
         isOpen={isEditTunnelModalOpen}
-        onClose={onEditTunnelModalClose}
+        onClose={closeGrantEditor}
         size="2xl"
       scrollBehavior="outside"
       backdrop="blur"
@@ -1178,15 +1186,8 @@ export default function UserPage() {
                   
                   <DatePicker
                     label="到期时间"
-                    value={editTunnelForm.expTime ? parseDate(new Date(editTunnelForm.expTime).toISOString().split('T')[0]) as any : null}
-                    onChange={(date) => {
-                      if (date) {
-                        const jsDate = new Date(date.year, date.month - 1, date.day, 23, 59, 59);
-                        setEditTunnelForm(prev => prev ? { ...prev, expTime: jsDate.getTime() } : null);
-                      } else {
-                        setEditTunnelForm(prev => prev ? { ...prev, expTime: Date.now() } : null);
-                      }
-                    }}
+                    value={editTunnelForm.expTime as any}
+                    onChange={date => setEditTunnelForm(prev => prev && ({ ...prev, expTime: date ? new CalendarDate(date.year, date.month, date.day) : null }))}
                     showMonthAndYearPickers
                     className="cursor-pointer"
                     isRequired
@@ -1204,9 +1205,15 @@ export default function UserPage() {
                 </RadioGroup>
               </>
             )}
+            {speedSync && <div role="status" className="text-sm space-y-1">
+              <p>面板已保存。本批节点已确认的规则：{speedSync.synced.join('、') || '无'}</p>
+              {speedSync.pending.length > 0 && <p>待同步规则：{speedSync.pending.join('、')}。节点就绪后可重试。</p>}
+              {speedSync.paused.length > 0 && <p>已暂停规则：{speedSync.paused.join('、')}，恢复时应用限速。</p>}
+            </div>}
           </ModalBody>
           <ModalFooter>
-            <Button onPress={onEditTunnelModalClose}>
+            <Button variant="flat" isDisabled={editTunnelLoading} onPress={handleRetrySpeed}>重试已保存限速</Button>
+            <Button onPress={closeGrantEditor}>
               取消
             </Button>
             <Button
@@ -1240,7 +1247,7 @@ export default function UserPage() {
               </div>
               <div className="flex-1">
                 <p className="text-foreground">
-                  确定要删除用户 <span className="font-semibold text-danger">"{userToDelete?.user}"</span> 吗？
+                  确定要删除用户 <span className="font-semibold text-danger">“{userToDelete?.user}”</span> 吗？
                 </p>
                 <p className="text-small text-default-500 mt-1">
                   此操作不可撤销，用户的所有数据将被永久删除。
@@ -1285,7 +1292,7 @@ export default function UserPage() {
               </div>
               <div className="flex-1">
                 <p className="text-foreground">
-                  确定要删除用户 <span className="font-semibold">{currentUser?.user}</span> 对隧道 <span className="font-semibold text-danger">"{tunnelToDelete?.tunnelName}"</span> 的权限吗？
+                  确定要删除用户 <span className="font-semibold">{currentUser?.user}</span> 对隧道 <span className="font-semibold text-danger">“{tunnelToDelete?.tunnelName}”</span> 的权限吗？
                 </p>
                 <p className="text-small text-default-500 mt-1">
                   删除后该用户将无法使用此隧道创建转发，此操作不可撤销。
@@ -1332,7 +1339,7 @@ export default function UserPage() {
               </div>
               <div className="flex-1">
                 <p className="text-foreground">
-                  确定要重置用户 <span className="font-semibold text-warning">"{userToReset?.user}"</span> 的流量吗？
+                  确定要重置用户 <span className="font-semibold text-warning">“{userToReset?.user}”</span> 的流量吗？
                 </p>
                 <p className="text-small text-default-500 mt-1">
                   该操作只会重置账号流量不会重置隧道权限流量，重置后该用户的上下行流量将归零，此操作不可撤销。
@@ -1401,7 +1408,7 @@ export default function UserPage() {
               </div>
               <div className="flex-1">
                 <p className="text-foreground">
-                  确定要重置用户 <span className="font-semibold">{currentUser?.user}</span> 对隧道 <span className="font-semibold text-warning">"{tunnelToReset?.tunnelName}"</span> 的流量吗？
+                  确定要重置用户 <span className="font-semibold">{currentUser?.user}</span> 对隧道 <span className="font-semibold text-warning">“{tunnelToReset?.tunnelName}”</span> 的流量吗？
                 </p>
                 <p className="text-small text-default-500 mt-1">
                   该操作只会重置隧道权限流量不会重置账号流量，重置后该隧道权限的上下行流量将归零，此操作不可撤销。

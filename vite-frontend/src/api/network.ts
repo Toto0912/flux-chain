@@ -1,3 +1,4 @@
+import { safeLogout } from '@/utils/logout';
 import axios, { AxiosResponse } from 'axios';
 import { getPanelAddresses, isWebViewFunc} from '@/utils/panel';
 
@@ -44,11 +45,7 @@ interface ApiResponse<T = any> {
 
 // 处理token失效的逻辑
 function handleTokenExpired() {
-  // 清除localStorage中的token
-  window.localStorage.removeItem('token');
-  window.localStorage.removeItem('role_id');
-  window.localStorage.removeItem('name');
-  
+  safeLogout();
   // 跳转到登录页面
   if (window.location.pathname !== '/') {
     window.location.href = '/';
@@ -83,17 +80,16 @@ const Network = {
           // 检查是否token失效
           if (isTokenExpired(response.data)) {
             handleTokenExpired();
-            return;
+            return resolve(response.data);
           }
           resolve(response.data);
         })
                  .catch(function(error: any) {
-           console.error('GET请求错误:', error);
-           
+
            // 检查是否是401错误（token失效）
            if (error.response && error.response.status === 401) {
              handleTokenExpired();
-             return;
+             return resolve({code: 401, msg: '未登录或token已过期', data: null as T});
            }
            
            resolve({"code": -1, "msg": error.message || "网络请求失败", "data": null as T});
@@ -120,17 +116,16 @@ const Network = {
           // 检查是否token失效
           if (isTokenExpired(response.data)) {
             handleTokenExpired();
-            return;
+            return resolve(response.data);
           }
           resolve(response.data);
         })
                  .catch(function(error: any) {
-           console.error('POST请求错误:', error);
-           
+
            // 检查是否是401错误（token失效）
            if (error.response && error.response.status === 401) {
              handleTokenExpired();
-             return;
+             return resolve({code: 401, msg: '未登录或token已过期', data: null as T});
            }
            
            resolve({"code": -1, "msg": error.message || "网络请求失败", "data": null as T});
@@ -138,5 +133,12 @@ const Network = {
     });
   }
 };
+
+export function subscriptionUrl(user: string, key: string) {
+  const url = new URL("open_api/sub_store", new URL(baseURL, window.location.href));
+  url.searchParams.set("user", user);
+  url.searchParams.set("key", key);
+  return url.toString();
+}
 
 export default Network; 

@@ -21,10 +21,12 @@ public class TunnelUpdateDto {
     private String name;
     
     @NotNull(message = "流量计算类型不能为空")
+    @Min(1) @Max(2)
     private Integer flow;
     
     // 流量倍率
-    @DecimalMin(value = "0.0", inclusive = false, message = "流量倍率必须大于0.0")
+    @javax.validation.constraints.Digits(integer = 3, fraction = 1, message = "流量倍率最多一位小数")
+    @DecimalMin(value = "0.1", message = "流量倍率不能小于0.1")
     @DecimalMax(value = "100.0", message = "流量倍率不能大于100.0")
     private BigDecimal trafficRatio;
 

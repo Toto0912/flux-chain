@@ -52,6 +52,15 @@ public class TunnelController extends BaseController {
 
     @LogAnnotation
     @RequireRole
+    @PostMapping("/retry-listeners")
+    public R retryListeners(@RequestBody java.util.Map<String,String> form) {
+        if (form.get("generation")==null) return R.err("缺少同步版本");
+        try { return tunnelService.retryListeners(Long.parseLong(form.get("id")),form.get("generation")); }
+        catch (NumberFormatException invalid) { return R.err("隧道编号无效"); }
+    }
+
+    @LogAnnotation
+    @RequireRole
     @PostMapping("/update")
     public R update(@Validated @RequestBody TunnelUpdateDto tunnelUpdateDto) {
         return tunnelService.updateTunnel(tunnelUpdateDto);
@@ -117,6 +126,13 @@ public class TunnelController extends BaseController {
         return userTunnelService.updateUserTunnel(updateDto);
     }
 
+
+    @LogAnnotation
+    @RequireRole
+    @PostMapping("/user/retry-speed")
+    public R retryGrantSpeed(@Validated @RequestBody com.admin.common.dto.GrantSpeedRetryDto request) {
+        return userTunnelService.retryGrantSpeed(request.getId(), request.getRuleIds());
+    }
 
     @LogAnnotation
     @PostMapping("/user/tunnel")

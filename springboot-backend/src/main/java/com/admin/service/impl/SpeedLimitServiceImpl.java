@@ -22,8 +22,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 
-import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -52,9 +50,6 @@ public class SpeedLimitServiceImpl extends ServiceImpl<SpeedLimitMapper, SpeedLi
     /** 限速规则状态 */
     private static final int SPEED_LIMIT_ACTIVE_STATUS = 1;
     private static final int SPEED_LIMIT_INACTIVE_STATUS = 0;
-    
-    /** 速度转换比率：比特到字节 */
-    private static final double BITS_TO_BYTES_RATIO = 8.0;
     
     /** 成功响应消息 */
     private static final String SUCCESS_UPDATE_MSG = "限速规则更新成功";
@@ -95,6 +90,7 @@ public class SpeedLimitServiceImpl extends ServiceImpl<SpeedLimitMapper, SpeedLi
      * @return 创建结果响应
      */
     @Override
+    @com.admin.common.annotation.SerializeNodePorts
     public R createSpeedLimit(SpeedLimitDto speedLimitDto) {
         // 1. 验证隧道
         TunnelValidationResult tunnelValidation = validateTunnelWithResult(speedLimitDto.getTunnelId(), speedLimitDto.getTunnelName());
@@ -137,6 +133,7 @@ public class SpeedLimitServiceImpl extends ServiceImpl<SpeedLimitMapper, SpeedLi
      * @return 更新结果响应
      */
     @Override
+    @com.admin.common.annotation.SerializeNodePorts
     public R updateSpeedLimit(SpeedLimitUpdateDto speedLimitUpdateDto) {
         // 1. 验证限速规则是否存在
         SpeedLimit speedLimit = this.getById(speedLimitUpdateDto.getId());
@@ -150,6 +147,12 @@ public class SpeedLimitServiceImpl extends ServiceImpl<SpeedLimitMapper, SpeedLi
             return R.err(tunnelValidation.getErrorMessage());
         }
 
+        if (!Objects.equals(speedLimit.getTunnelId(), speedLimitUpdateDto.getTunnelId())) {
+            R usage = checkSpeedLimitUsage(speedLimit.getId());
+            if (usage.getCode() != 0) return usage;
+        }
+
+        Tunnel previousOwner = tunnelService.getById(speedLimit.getTunnelId());
         // 3. 更新限速规则数据
         updateSpeedLimitEntity(speedLimitUpdateDto, speedLimit);
 
@@ -160,7 +163,17 @@ public class SpeedLimitServiceImpl extends ServiceImpl<SpeedLimitMapper, SpeedLi
         }
 
         // 5. 保存更新
-        boolean result = this.updateById(speedLimit);
+        boolean moved = previousOwner != null && !Objects.equals(previousOwner.getInNodeId(),tunnelValidation.getTunnel().getInNodeId());
+        boolean result = Boolean.TRUE.equals(transactions.execute(tx -> {
+            if (!updateById(speedLimit)) return false;
+            if (moved) cleanupDb.update("INSERT INTO limiter_cleanup(node_id,limiter_id,version) VALUES(?,?,?) ON DUPLICATE KEY UPDATE version=VALUES(version)",
+                    previousOwner.getInNodeId(),speedLimit.getId(),java.util.UUID.randomUUID().toString());
+            return true;
+        }));
+        if (result && moved) {
+            removeStaleDefinition(previousOwner.getInNodeId(),speedLimit.getId());
+            if (cleanupDb.queryForObject("SELECT COUNT(*) FROM limiter_cleanup WHERE node_id=? AND limiter_id=?",Integer.class,previousOwner.getInNodeId(),speedLimit.getId())!=0) return R.err(202,"新入口已确认，旧入口待快照清理");
+        }
         return result ? R.ok(SUCCESS_UPDATE_MSG) : R.err(ERROR_UPDATE_MSG);
     }
 
@@ -172,6 +185,7 @@ public class SpeedLimitServiceImpl extends ServiceImpl<SpeedLimitMapper, SpeedLi
      * @return 删除结果响应
      */
     @Override
+    @com.admin.common.annotation.SerializeNodePorts
     public R deleteSpeedLimit(Long id) {
         // 1. 验证限速规则是否存在
         SpeedLimit speedLimit = this.getById(id);
@@ -193,11 +207,35 @@ public class SpeedLimitServiceImpl extends ServiceImpl<SpeedLimitMapper, SpeedLi
         }
 
         // 4. 调用Gost API删除限速器
-        deleteGostLimiter(id, tunnel);
+        R deleted = deleteGostLimiter(id, tunnel);
+        if (deleted.getCode()!=0) return deleted;
 
         // 5. 删除限速规则
         boolean result = this.removeById(id);
         return result ? R.ok(SUCCESS_DELETE_MSG) : R.err(ERROR_DELETE_MSG);
+    }
+
+    @com.admin.common.annotation.SerializeNodePorts
+    public void removeStaleDefinition(long nodeId, long id) {
+        SpeedLimit definition = getById(id);
+        Tunnel owner = definition == null ? null : tunnelService.getById(definition.getTunnelId());
+        if (owner == null || !Objects.equals(nodeId,owner.getInNodeId())) {
+            GostDto ack = GostUtil.DeleteLimiters(nodeId,id);
+            if (ack == null || !(isGostOperationSuccess(ack) || ("limiter "+id+" not found").equals(ack.getMsg()))) return;
+        }
+        cleanupDb.update("DELETE FROM limiter_cleanup WHERE node_id=? AND limiter_id=?",nodeId,id);
+    }
+
+    @javax.annotation.Resource private org.springframework.jdbc.core.JdbcTemplate cleanupDb;
+    @javax.annotation.Resource private org.springframework.transaction.support.TransactionTemplate transactions;
+
+    @org.springframework.scheduling.annotation.Scheduled(fixedDelay=15000)
+    @com.admin.common.annotation.SerializeNodePorts
+    public void retryOldLimiters() {
+        for (var row : cleanupDb.queryForList("SELECT node_id,limiter_id FROM limiter_cleanup")) {
+            long node = ((Number)row.get("node_id")).longValue();
+            if (com.admin.common.utils.WebSocketServer.online(node)) removeStaleDefinition(node,((Number)row.get("limiter_id")).longValue());
+        }
     }
 
     // ========== 私有辅助方法 ==========
@@ -286,7 +324,7 @@ public class SpeedLimitServiceImpl extends ServiceImpl<SpeedLimitMapper, SpeedLi
      * @return 操作结果响应
      */
     private R addGostLimiter(SpeedLimit speedLimit, Tunnel tunnel) {
-        String speedInMBps = convertBitsToMBps(speedLimit.getSpeed());
+        String speedInMBps = GostUtil.limiterRate(speedLimit.getSpeed());
         Node node = nodeService.getNodeById(tunnel.getInNodeId());
         
         GostDto gostResult = GostUtil.AddLimiters(
@@ -306,7 +344,7 @@ public class SpeedLimitServiceImpl extends ServiceImpl<SpeedLimitMapper, SpeedLi
      * @return 操作结果响应
      */
     private R updateGostLimiter(SpeedLimit speedLimit, Tunnel tunnel) {
-        String speedInMBps = convertBitsToMBps(speedLimit.getSpeed());
+        String speedInMBps = GostUtil.limiterRate(speedLimit.getSpeed());
         Node node = nodeService.getNodeById(tunnel.getInNodeId());
 
         // 尝试更新限速器
@@ -331,7 +369,7 @@ public class SpeedLimitServiceImpl extends ServiceImpl<SpeedLimitMapper, SpeedLi
         Node node = nodeService.getNodeById(tunnel.getInNodeId());
         GostDto gostResult = GostUtil.DeleteLimiters(node.getId(), speedLimitId);
         
-        return isGostOperationSuccess(gostResult) ? R.ok() : R.err(gostResult.getMsg());
+        return isGostOperationSuccess(gostResult) || ("limiter "+speedLimitId+" not found").equals(gostResult.getMsg()) ? R.ok() : R.err(gostResult.getMsg());
     }
 
     /**
@@ -344,17 +382,6 @@ public class SpeedLimitServiceImpl extends ServiceImpl<SpeedLimitMapper, SpeedLi
         speedLimitService.updateById(speedLimit);
     }
 
-    /**
-     * 将比特率转换为兆字节每秒
-     * 
-     * @param speedInBits 比特率速度
-     * @return 兆字节每秒字符串
-     */
-    private String convertBitsToMBps(Integer speedInBits) {
-        double mbs = speedInBits / BITS_TO_BYTES_RATIO;
-        BigDecimal bd = new BigDecimal(mbs).setScale(1, RoundingMode.HALF_UP);
-        return bd.doubleValue() + "";
-    }
 
     /**
      * 检查Gost操作是否成功
@@ -363,7 +390,7 @@ public class SpeedLimitServiceImpl extends ServiceImpl<SpeedLimitMapper, SpeedLi
      * @return 是否成功
      */
     private boolean isGostOperationSuccess(GostDto gostResult) {
-        return Objects.equals(gostResult.getMsg(), GOST_SUCCESS_MSG);
+        return gostResult != null && Objects.equals(gostResult.getCode(),0) && Objects.equals(gostResult.getMsg(), GOST_SUCCESS_MSG);
     }
 
     // ========== 内部数据类 ==========

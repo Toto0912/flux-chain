@@ -150,12 +150,12 @@ func exchange(ctx context.Context, addr string, request []byte, maxReply int, ma
 }
 
 func exchangeConnected(ctx context.Context, conn net.Conn, request []byte, maxReply int, matches func([]byte) bool) ([]byte, time.Duration, error) {
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
 	deadline, _ := ctx.Deadline()
 	if err := conn.SetDeadline(deadline); err != nil {
 		return nil, 0, err
 	}
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	defer stop()
 
 	started := time.Now()
 	if _, err := conn.Write(request); err != nil {

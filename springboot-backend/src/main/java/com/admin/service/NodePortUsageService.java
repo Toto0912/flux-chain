@@ -6,9 +6,9 @@ import com.admin.entity.Tunnel;
 import com.admin.mapper.ForwardMapper;
 import com.admin.mapper.ForwardChainMapper;
 import com.admin.mapper.TunnelMapper;
-import com.alibaba.fastjson.JSON;
-import com.alibaba.fastjson.JSONArray;
-import com.alibaba.fastjson.JSONObject;
+import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONArray;
+import com.alibaba.fastjson2.JSONObject;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import org.springframework.stereotype.Service;
 
@@ -35,7 +35,9 @@ public class NodePortUsageService {
             reserve(used, tunnel.getOutNodeId(), forward.getOutPort());
         }
         // Paused configurations also retain their ports.
-        for (ForwardChain chain : forwardChainMapper.selectList(new QueryWrapper<ForwardChain>())) {
+        List<ForwardChain> reservations = new ArrayList<>(forwardChainMapper.selectList(new QueryWrapper<ForwardChain>()));
+        for (String saved : forwardChainMapper.rollbackConfigs()) reservations.add(JSON.parseObject(saved,ForwardChain.class));
+        for (ForwardChain chain : reservations) {
             if (excludeChainId != null && Objects.equals(chain.getId(), excludeChainId)) continue;
             reserve(used, chain.getInNodeId(), chain.getInPort());
             collectChainEndpointPorts(chain).forEach((nodeId, ports) -> used.computeIfAbsent(nodeId, k -> new HashSet<>()).addAll(ports));

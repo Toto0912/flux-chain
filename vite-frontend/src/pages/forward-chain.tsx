@@ -21,6 +21,8 @@ type PathHop = { nodeName: string; port?: number };
 type ChainPath = { name: string; hops: PathHop[]; available: boolean; latencyMs?: number | null; error?: string | null };
 type ProbeMode = "tcp" | "udp_stun" | "udp_echo";
 type ChainItem = {
+  pendingOperation?: string;
+  pendingResources?: string;
   id: number;
   name: string;
   userId?: number | null;
@@ -132,6 +134,7 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onEdit, on
       <Card className="min-w-0 border border-divider shadow-sm">
         <CardHeader className="items-start justify-between gap-2 px-3 pb-2 pt-3 sm:px-4">
           <div className="min-w-0">
+            {chain.pendingOperation && <p role="status">同步待确认 · 节点 {Array.from(new Set((JSON.parse(chain.pendingResources || "[]") as {node: number}[]).map(ref => ref.node))).join("、") || "等待面板完成"}</p>}
             <h3 className="break-words text-sm font-semibold text-foreground">{chain.name}</h3>
             <p className="break-words text-xs text-default-500">{entryName(chain.inNodeId, entryNode)}</p>
           </div>
@@ -143,7 +146,7 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onEdit, on
                 <path d="M7 2a2 2 0 1 1 .001 4.001A2 2 0 0 1 7 2zm0 6a2 2 0 1 1 .001 4.001A2 2 0 0 1 7 8zm0 6a2 2 0 1 1 .001 4.001A2 2 0 0 1 7 14zm6-8a2 2 0 1 1-.001-4.001A2 2 0 0 1 13 6zm0 2a2 2 0 1 1 .001 4.001A2 2 0 0 1 13 8zm0 6a2 2 0 1 1 .001 4.001A2 2 0 0 1 13 14z" />
               </svg>
             </button>
-            <Switch size="sm" isSelected={running} aria-label={`${running ? "暂停" : "启用"} ${chain.name}`} onValueChange={onToggle} />
+            <Switch size="sm" isDisabled={!!chain.pendingOperation} isSelected={running} aria-label={`${running ? "暂停" : "启用"} ${chain.name}`} onValueChange={onToggle} />
             <Chip size="sm" color={running ? "success" : "danger"} variant="flat">{running ? "运行中" : "已暂停"}</Chip>
           </div>
         </CardHeader>
@@ -348,19 +351,21 @@ export default function ForwardChainPage() {
       if (seen.has(id)) { toast.error("入口和各跳候选服务器不能重复，请重新选择"); return; }
       seen.add(id);
     }
-    if (intervalMs < MIN_PROBE_INTERVAL_SECONDS * 1000 || intervalMs > 3600000 || timeoutMs < 1000 || timeoutMs > 5000 || threshold < 1 || threshold > timeoutMs) { toast.error("探测间隔、超时时间或切换阈值超出允许范围"); return; }
+    const targetPort = Number(form.targetPort);
+    if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) { toast.error("目标端口必须为1到65535之间的整数"); return; }
+    if (![intervalMs, timeoutMs, threshold].every(Number.isInteger) || intervalMs < MIN_PROBE_INTERVAL_SECONDS * 1000 || intervalMs > 3600000 || timeoutMs < 1000 || timeoutMs > 5000 || threshold < 1 || threshold > timeoutMs) { toast.error("探测间隔、超时时间或切换阈值超出允许范围"); return; }
     const parsedEchoPort = parseUdpEchoPort(form.udpEchoPort);
     if (form.protocol === "udp" && form.probeMode === "udp_echo" && !parsedEchoPort.valid) { toast.error("UDP 回显端口必须为1到65535之间的整数"); return; }
     setSaving(true);
-    const data = { id: form.id, name: form.name.trim(), inNodeId: form.inNodeId, inPort, targetHost: form.targetHost.trim(), targetPort: Number(form.targetPort), protocol: form.protocol, probeMode: form.probeMode, udpEchoPort: parsedEchoPort.port, probeIntervalMs: intervalMs, probeTimeoutMs: timeoutMs, switchThresholdMs: threshold, hops: form.hops };
+    const data = { id: form.id, name: form.name.trim(), inNodeId: form.inNodeId, inPort, targetHost: form.targetHost.trim(), targetPort, protocol: form.protocol, probeMode: form.probeMode, udpEchoPort: parsedEchoPort.port, probeIntervalMs: intervalMs, probeTimeoutMs: timeoutMs, switchThresholdMs: threshold, hops: form.hops };
     const result = form.id ? await updateForwardChain(data) : await createForwardChain(data);
     setSaving(false);
-    if (result.code === 0) { toast.success(form.id ? "转发链已更新" : "转发链已创建"); setOpen(false); await reload(); } else toast.error(result.msg || "保存失败");
+    if (result.code === 0) { toast.success(form.id ? "转发链已更新" : "转发链已创建"); setOpen(false); await reload(); } else if (result.code === 202) { toast.success(result.msg); setOpen(false); await reload(); } else toast.error(result.msg || "保存失败");
   };
   const remove = async (chain: ChainItem) => {
     if (!window.confirm(`确定删除转发链“${chain.name}”吗？`)) return;
     const result = await deleteForwardChain(chain.id);
-    if (result.code === 0) { toast.success("转发链已删除"); await reload(); } else toast.error(result.msg || "删除失败");
+    if (result.code === 0) { toast.success("转发链已删除"); await reload(); } else if (result.code === 202) { toast.success(result.msg); await reload(); } else toast.error(result.msg || "删除失败");
   };
   const toggle = async (chain: ChainItem) => {
     const result = await setForwardChainStatus(chain.id, chain.status === 1 ? 0 : 1);

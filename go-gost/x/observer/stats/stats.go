@@ -8,13 +8,15 @@ import (
 )
 
 type Stats struct {
-	updated      atomic.Bool
-	totalConns   atomic.Uint64
-	currentConns atomic.Uint64
-	inputBytes   atomic.Uint64
-	outputBytes  atomic.Uint64
-	totalErrs    atomic.Uint64
-	resetTraffic bool
+	WithheldInput  atomic.Uint64
+	WithheldOutput atomic.Uint64
+	updated        atomic.Bool
+	totalConns     atomic.Uint64
+	currentConns   atomic.Uint64
+	inputBytes     atomic.Uint64
+	outputBytes    atomic.Uint64
+	totalErrs      atomic.Uint64
+	resetTraffic   bool
 }
 
 func NewStats(resetTraffic bool) stats.Stats {
@@ -66,9 +68,11 @@ func (s *Stats) Get(kind stats.Kind) uint64 {
 	return 0
 }
 
-func (s *Stats) ResetTraffic(reportedInputBytes, reportedOutputBytes uint64) {
-	s.inputBytes.Store(reportedInputBytes)
-	s.outputBytes.Store(reportedOutputBytes)
+// The service has one reporting loop. Subtract only the acknowledged sample;
+// concurrent Add operations remain available to the next report.
+func (s *Stats) AcknowledgeTraffic(input, output uint64) {
+	s.inputBytes.Add(-input)
+	s.outputBytes.Add(-output)
 }
 
 func (s *Stats) Reset() {

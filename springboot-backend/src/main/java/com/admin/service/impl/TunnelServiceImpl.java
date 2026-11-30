@@ -18,7 +18,7 @@ import com.admin.service.ForwardService;
 import com.admin.service.NodeService;
 import com.admin.service.TunnelService;
 import com.admin.service.UserTunnelService;
-import com.alibaba.fastjson.JSONObject;
+import com.alibaba.fastjson2.JSONObject;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import lombok.Data;
@@ -47,6 +47,11 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
     // ========== 常量定义 ==========
     
     /** 隧道类型常量 */
+    @javax.annotation.Resource private org.springframework.jdbc.core.JdbcTemplate intentDb;
+    @javax.annotation.Resource private org.springframework.transaction.support.TransactionTemplate transactions;
+    private boolean pendingOperations(Number tunnel){
+        return intentDb.queryForObject("SELECT EXISTS(SELECT 1 FROM forward_operation op JOIN forward f ON f.id=op.forward_id WHERE op.target_tunnel=?)",Integer.class,tunnel)!=0;
+    }
     private static final int TUNNEL_TYPE_PORT_FORWARD = 1;  // 端口转发
     private static final int TUNNEL_TYPE_TUNNEL_FORWARD = 2; // 隧道转发
     
@@ -107,6 +112,7 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
      * @return 创建结果响应
      */
     @Override
+    @com.admin.common.annotation.SerializeNodePorts
     public R createTunnel(TunnelDto tunnelDto) {
         // 1. 验证隧道名称唯一性
         R nameValidationResult = validateTunnelNameUniqueness(tunnelDto.getName());
@@ -152,6 +158,10 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
     @Override
     public R getAllTunnels() {
         List<Tunnel> tunnelList = this.list();
+        for (Tunnel t : tunnelList) {
+            var pending = intentDb.queryForList("SELECT generation FROM tunnel_sync WHERE tunnel_id=? LIMIT 1",String.class,t.getId());
+            if (!pending.isEmpty()) t.setSyncGeneration(pending.get(0));
+        }
         return R.ok(tunnelList);
     }
 
@@ -162,6 +172,7 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
      * @return 更新结果响应
      */
     @Override
+    @com.admin.common.annotation.SerializeNodePorts
     public R updateTunnel(TunnelUpdateDto tunnelUpdateDto) {
         // 1. 验证隧道是否存在
         Tunnel existingTunnel = this.getById(tunnelUpdateDto.getId());
@@ -183,6 +194,11 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
         }
 
 
+        if(up!=0 && pendingOperations(tunnelUpdateDto.getId()))return R.err("目标隧道已有未完成的转发部署");
+        if (up != 0 && forwardService.count(new QueryWrapper<Forward>().eq("tunnel_id", existingTunnel.getId())
+                .ne("status", 1)) > 0) {
+            return R.err("隧道含暂停或异常转发，无法同步监听配置");
+        }
         // 5. 更新允许修改的字段
         existingTunnel.setName(tunnelUpdateDto.getName());
         existingTunnel.setFlow(tunnelUpdateDto.getFlow());
@@ -191,34 +207,50 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
         existingTunnel.setTrafficRatio(tunnelUpdateDto.getTrafficRatio());
         existingTunnel.setProtocol(tunnelUpdateDto.getProtocol());
         existingTunnel.setInterfaceName(tunnelUpdateDto.getInterfaceName());
-        this.updateById(existingTunnel);
-        int err = 0;
-        if (up != 0){
-            System.out.println("123123");
-            List<Forward> tunnel = forwardService.list(new QueryWrapper<Forward>().eq("tunnel_id", tunnelUpdateDto.getId()));
-            if (!tunnel.isEmpty()) {
-                for (Forward forward : tunnel) {
-                    ForwardUpdateDto forwardUpdateDto = new ForwardUpdateDto();
-                    forwardUpdateDto.setId(forward.getId());
-                    forwardUpdateDto.setUserId(forward.getUserId());
-                    forwardUpdateDto.setName(forward.getName());
-                    forwardUpdateDto.setTunnelId(forward.getTunnelId());
-                    forwardUpdateDto.setRemoteAddr(forward.getRemoteAddr());
-                    forwardUpdateDto.setStrategy(forward.getStrategy());
-                    forwardUpdateDto.setInPort(forward.getInPort());
-                    forwardUpdateDto.setInterfaceName(forward.getInterfaceName());
-                    R r = forwardService.updateForward(forwardUpdateDto);
-                    if (r.getCode() != 0){
-                        err++;
-                    }
-                }
+        boolean changed = up != 0;
+        boolean saved = Boolean.TRUE.equals(transactions.execute(tx -> {
+            if (!updateById(existingTunnel)) return false;
+            if (changed) {
+                intentDb.update("DELETE FROM tunnel_sync WHERE tunnel_id=?", existingTunnel.getId());
+                intentDb.update("INSERT INTO tunnel_sync(tunnel_id,forward_id,generation) SELECT tunnel_id,id,? FROM forward WHERE tunnel_id=?",
+                        java.util.UUID.randomUUID().toString(),existingTunnel.getId());
             }
-        }
+            return true;
+        }));
+        if (!saved) return R.err("隧道更新失败");
+        return retryListeners(existingTunnel.getId(), null);
+    }
 
-        if (err != 0) {
-            return R.err("隧道信息更新成功，但部分转发同步更新失败");
+    @Override
+    @com.admin.common.annotation.SerializeNodePorts(boundedWait=true)
+    public R retryListeners(long tunnelId, String generation) {
+        var pending = intentDb.queryForList("SELECT forward_id,generation FROM tunnel_sync WHERE tunnel_id=? ORDER BY last_attempt,forward_id",tunnelId);
+        if (pending.isEmpty()) return R.ok("隧道配置已同步");
+        String current = pending.get(0).get("generation").toString();
+        if (generation != null && !current.equals(generation)) return R.err(409,"目标配置已更新，请刷新");
+        var failed = new java.util.ArrayList<Long>();
+        long until = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(8);
+        for (var row : pending) {
+            long id = ((Number)row.get("forward_id")).longValue();
+            if (System.nanoTime() >= until) { failed.add(id); continue; }
+            intentDb.update("UPDATE tunnel_sync SET last_attempt=? WHERE tunnel_id=? AND forward_id=? AND generation=?",System.currentTimeMillis(),tunnelId,id,current);
+            Forward rule = forwardService.getById(id);
+            if (rule != null && rule.getTunnelId().longValue()==tunnelId) {
+                if (!java.util.Set.of(1,-1).contains(rule.getStatus())) { failed.add(id); continue; }
+                var dto = new ForwardUpdateDto();
+                org.springframework.beans.BeanUtils.copyProperties(rule,dto);
+                if (rule.getTargetHealthConfig()!=null && !rule.getTargetHealthConfig().isBlank())
+                    dto.setTargetHealth(com.alibaba.fastjson2.JSON.parseObject(rule.getTargetHealthConfig(), com.admin.common.dto.ForwardTargetHealthConfig.class));
+                try {
+                    if (!com.admin.common.utils.WebSocketServer.withBudget(until,()->forwardService.updateForward(dto).getCode()==0)) { failed.add(id); continue; }
+                } catch (com.admin.common.exception.ForwardValidationException rejected) { failed.add(id); continue; }
+            }
+            intentDb.update("DELETE FROM tunnel_sync WHERE tunnel_id=? AND forward_id=? AND generation=?",tunnelId,id,current);
         }
-        return R.ok("隧道更新成功");
+        if (failed.isEmpty()) return R.ok("隧道配置已同步");
+        R result = R.err(1,"隧道已保存，以下规则待同步：" + failed);
+        result.setData(java.util.Map.of("generation",current,"pending",failed));
+        return result;
     }
 
     /**
@@ -229,6 +261,7 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
      * @return 删除结果响应
      */
     @Override
+    @com.admin.common.annotation.SerializeNodePorts
     public R deleteTunnel(Long id) {
         // 1. 验证隧道是否存在
         if (!isTunnelExists(id)) {
@@ -236,13 +269,19 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
         }
 
         // 2. 检查隧道使用情况
+        var definitions = intentDb.queryForList("SELECT id FROM speed_limit WHERE tunnel_id=? ORDER BY id",Long.class,id);
+        if (!definitions.isEmpty()) return R.err("隧道仍有限速定义 " + definitions);
         R usageCheckResult = checkTunnelUsage(id);
         if (usageCheckResult.getCode() != 0) {
             return usageCheckResult;
         }
 
         // 3. 执行删除操作
-        boolean result = this.removeById(id);
+        boolean result = Boolean.TRUE.equals(transactions.execute(tx -> {
+            if (!removeById(id)) return false;
+            intentDb.update("DELETE FROM tunnel_sync WHERE tunnel_id=?",id);
+            return true;
+        }));
         return result ? R.ok(SUCCESS_DELETE_MSG) : R.err(ERROR_DELETE_MSG);
     }
 
@@ -490,6 +529,7 @@ public class TunnelServiceImpl extends ServiceImpl<TunnelMapper, Tunnel> impleme
      * @return 检查结果响应
      */
     private R checkTunnelUsage(Long tunnelId) {
+        if(pendingOperations(tunnelId))return R.err("隧道仍有候选部署引用，请等待同步");
         // 检查转发使用情况
         R forwardCheckResult = checkForwardUsage(tunnelId);
         if (forwardCheckResult.getCode() != 0) {

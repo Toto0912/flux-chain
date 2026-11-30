@@ -271,3 +271,6 @@ logDir_IS_UNDEFINED/
 /temp_migration.sql
 /database_backup_*.sql
 /images-download.tar.gz
+
+.initial-admin-password
+.initial-admin.*

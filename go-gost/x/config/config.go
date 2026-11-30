@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"io"
+	"reflect"
 	"sync"
 	"time"
 
@@ -30,16 +31,76 @@ func Global() *Config {
 	globalMux.RLock()
 	defer globalMux.RUnlock()
 
-	cfg := &Config{}
-	*cfg = *global
-	return cfg
+	return cloneValue(reflect.ValueOf(global)).Interface().(*Config)
+}
+
+// Config is an acyclic configuration tree. Preserve concrete metadata types used
+// by the parsers, including integer widths, durations, slices and nested maps.
+func cloneValue(v reflect.Value) reflect.Value {
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
+		}
+		copy := reflect.New(v.Type()).Elem()
+		if v.Kind() == reflect.Pointer {
+			copy.Set(reflect.New(v.Type().Elem()))
+			copy.Elem().Set(cloneValue(v.Elem()))
+		} else {
+			copy.Set(cloneValue(v.Elem()))
+		}
+		return copy
+	case reflect.Map:
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
+		}
+		copy := reflect.MakeMapWithSize(v.Type(), v.Len())
+		it := v.MapRange()
+		for it.Next() {
+			copy.SetMapIndex(it.Key(), cloneValue(it.Value()))
+		}
+		return copy
+	case reflect.Slice, reflect.Array:
+		var copy reflect.Value
+		if v.Kind() == reflect.Slice {
+			if v.IsNil() {
+				return reflect.Zero(v.Type())
+			}
+			copy = reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		} else {
+			copy = reflect.New(v.Type()).Elem()
+		}
+		for i := 0; i < v.Len(); i++ {
+			copy.Index(i).Set(cloneValue(v.Index(i)))
+		}
+		return copy
+	case reflect.Struct:
+		copy := reflect.New(v.Type()).Elem()
+		copy.Set(v)
+		for i := 0; i < v.NumField(); i++ {
+			if v.Type().Field(i).IsExported() {
+				copy.Field(i).Set(cloneValue(v.Field(i)))
+			}
+		}
+		return copy
+	default:
+		return v
+	}
+}
+
+// CloneService detaches the parser's mutable service configuration from published snapshots.
+func CloneService(c *ServiceConfig) *ServiceConfig {
+	if c == nil {
+		return nil
+	}
+	return cloneValue(reflect.ValueOf(c)).Interface().(*ServiceConfig)
 }
 
 func Set(c *Config) {
 	globalMux.Lock()
 	defer globalMux.Unlock()
 
-	global = c
+	global = cloneValue(reflect.ValueOf(c)).Interface().(*Config)
 }
 
 func OnUpdate(f func(c *Config) error) error {
@@ -499,11 +560,13 @@ type ServiceEvent struct {
 }
 
 type ServiceStats struct {
-	TotalConns   uint64 `yaml:"totalConns" json:"totalConns"`
-	CurrentConns uint64 `yaml:"currentConns" json:"currentConns"`
-	TotalErrs    uint64 `yaml:"totalErrs" json:"totalErrs"`
-	InputBytes   uint64 `yaml:"inputBytes" json:"inputBytes"`
-	OutputBytes  uint64 `yaml:"outputBytes" json:"outputBytes"`
+	WithheldInput  uint64 `json:"withheldInput,omitempty" yaml:"withheldInput,omitempty"`
+	WithheldOutput uint64 `json:"withheldOutput,omitempty" yaml:"withheldOutput,omitempty"`
+	TotalConns     uint64 `yaml:"totalConns" json:"totalConns"`
+	CurrentConns   uint64 `yaml:"currentConns" json:"currentConns"`
+	TotalErrs      uint64 `yaml:"totalErrs" json:"totalErrs"`
+	InputBytes     uint64 `yaml:"inputBytes" json:"inputBytes"`
+	OutputBytes    uint64 `yaml:"outputBytes" json:"outputBytes"`
 }
 
 type ChainConfig struct {
@@ -610,8 +673,7 @@ func (c *Config) Write(w io.Writer, format string) error {
 	case "json":
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
-		enc.Encode(c)
-		return nil
+		return enc.Encode(c)
 	case "yaml":
 		fallthrough
 	default:

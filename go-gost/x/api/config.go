@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
-	"os"
 
 	"github.com/gin-gonic/gin"
-	"github.com/go-gost/core/observer/stats"
 	"github.com/go-gost/x/config"
 	"github.com/go-gost/x/registry"
 	"github.com/go-gost/x/service"
@@ -44,42 +42,32 @@ func getConfig(ctx *gin.Context) {
 	var req getConfigRequest
 	ctx.ShouldBindQuery(&req)
 
-	config.OnUpdate(func(c *config.Config) error {
-		for _, svc := range c.Services {
-			if svc == nil {
-				continue
+	c := config.Global()
+	for _, svc := range c.Services {
+		if svc == nil {
+			continue
+		}
+		s := registry.ServiceRegistry().Get(svc.Name)
+		ss, ok := s.(serviceStatus)
+		if ok && ss != nil {
+			status := ss.Status()
+			svc.Status = &config.ServiceStatus{
+				CreateTime: status.CreateTime().Unix(),
+				State:      string(status.State()),
 			}
-			s := registry.ServiceRegistry().Get(svc.Name)
-			ss, ok := s.(serviceStatus)
-			if ok && ss != nil {
-				status := ss.Status()
-				svc.Status = &config.ServiceStatus{
-					CreateTime: status.CreateTime().Unix(),
-					State:      string(status.State()),
-				}
-				if st := status.Stats(); st != nil {
-					svc.Status.Stats = &config.ServiceStats{
-						TotalConns:   st.Get(stats.KindTotalConns),
-						CurrentConns: st.Get(stats.KindCurrentConns),
-						TotalErrs:    st.Get(stats.KindTotalErrs),
-						InputBytes:   st.Get(stats.KindInputBytes),
-						OutputBytes:  st.Get(stats.KindOutputBytes),
-					}
-				}
-				for _, ev := range status.Events() {
-					if !ev.Time.IsZero() {
-						svc.Status.Events = append(svc.Status.Events, config.ServiceEvent{
-							Time: ev.Time.Unix(),
-							Msg:  ev.Message,
-						})
-					}
+			svc.Status.Stats = service.StatusStats(status.Stats())
+			for _, ev := range status.Events() {
+				if !ev.Time.IsZero() {
+					svc.Status.Events = append(svc.Status.Events, config.ServiceEvent{
+						Time: ev.Time.Unix(),
+						Msg:  ev.Message,
+					})
 				}
 			}
 		}
-		return nil
-	})
+	}
 	var resp getConfigResponse
-	resp.Config = config.Global()
+	resp.Config = c
 
 	buf := &bytes.Buffer{}
 	switch req.Format {
@@ -88,7 +76,10 @@ func getConfig(ctx *gin.Context) {
 		req.Format = "json"
 	}
 
-	resp.Config.Write(buf, req.Format)
+	if err := resp.Config.Write(buf, req.Format); err != nil {
+		writeError(ctx, &Error{statusCode: http.StatusInternalServerError, Code: ErrCodeSaveConfigFailed, Msg: "encode configuration"})
+		return
+	}
 
 	contentType := "application/json"
 	if req.Format == "yaml" {
@@ -140,18 +131,7 @@ func saveConfig(ctx *gin.Context) {
 		file = req.Path
 	}
 
-	f, err := os.Create(file)
-	if err != nil {
-		writeError(ctx, &Error{
-			statusCode: http.StatusInternalServerError,
-			Code:       ErrCodeSaveConfigFailed,
-			Msg:        fmt.Sprintf("create file: %s", err.Error()),
-		})
-		return
-	}
-	defer f.Close()
-
-	if err := config.Global().Write(f, req.Format); err != nil {
+	if err := config.Save(file, req.Format); err != nil {
 		writeError(ctx, &Error{
 			statusCode: http.StatusInternalServerError,
 			Code:       ErrCodeSaveConfigFailed,

@@ -84,7 +84,7 @@ func worker(id int, args []string, ctx *context.Context, ret *int) {
 	}
 }
 
-func init() {
+func parseFlags() {
 	var printVersion bool
 
 	flag.Var(&services, "L", "service list")
@@ -106,23 +106,25 @@ func init() {
 }
 
 func main() {
+	parseFlags()
 	// 加载配置文件
 	config, err := LoadConfig("config.json")
 	if err != nil {
-		fmt.Println("❌ 配置加载失败: %v\n", err)
+		fmt.Printf("❌ 配置加载失败: %v\n", err)
 		fmt.Println("请确保当前目录存在 config.json 文件")
 		os.Exit(1)
 	}
 
-	fmt.Println("✅ 配置加载成功 - addr: %s", config.Addr)
+	fmt.Printf("✅ 配置加载成功 - addr: %s\n", config.Addr)
 
 	log := xlogger.NewLogger()
 	logger.SetDefault(log)
 
 	service.SetUseQuerySecret(config.LegacyQuerySecret || os.Getenv("FLUXCHAIN_LEGACY_QUERY_SECRET") == "1")
+	service.SetHTTPReportURL(config.Addr, config.Secret)
+	service.SetProtocolBlock(config.Http, config.Tls, config.Socks)
 	wsReporter := socket.StartWebSocketReporterWithConfig(config.Addr, config.Secret, config.Http, config.Tls, config.Socks, nodeAgentVersion)
 	defer wsReporter.Stop()
-	service.SetHTTPReportURL(config.Addr, config.Secret)
 
 	p := &program{}
 	if err := svc.Run(p); err != nil {

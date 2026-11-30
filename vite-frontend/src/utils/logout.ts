@@ -3,5 +3,5 @@
  * 清除登录相关数据，但保留用户偏好设置（如主题）
  */
 export const safeLogout = () => {
-  localStorage.clear();
+  for (const key of ['token', 'role_id', 'name', 'admin', 'forward-order', 'e']) localStorage.removeItem(key);
 }; 

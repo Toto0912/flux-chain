@@ -13,7 +13,9 @@ ENV LANG=en_US.UTF-8
 ENV LANGUAGE=en_US:en
 ENV LC_ALL=en_US.UTF-8
 
-RUN apt-get update \
+# 构建机可用 ubuntu_sources 提供可达的签名 Ubuntu 镜像源。
+RUN --mount=type=secret,id=ubuntu_sources,target=/etc/apt/sources.list.d/ubuntu.sources \
+    apt-get update --error-on=any \
     && apt-get install -y --no-install-recommends fontconfig fonts-dejavu wget \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*

@@ -1,8 +1,9 @@
+import { isAdmin as currentAccountIsAdmin } from '@/utils/auth';
+import { useSiteName } from "@/config/use-site-name";
 import React, { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 
 import { Logo } from '@/components/icons';
-import { siteConfig } from '@/config/site';
 
 interface TabItem {
   path: string;
@@ -18,6 +19,7 @@ export default function H5Layout({
 }: {
   children: React.ReactNode;
 }) {
+  const siteName = useSiteName();
   const navigate = useNavigate();
   const location = useLocation();
   const [isAdmin, setIsAdmin] = useState(false);
@@ -86,13 +88,7 @@ export default function H5Layout({
   useEffect(() => {
 
     // 兼容处理：如果没有admin字段，根据role_id判断（0为管理员）
-    let adminFlag = localStorage.getItem('admin') === 'true';
-    if (localStorage.getItem('admin') === null) {
-      const roleId = parseInt(localStorage.getItem('role_id') || '1', 10);
-      adminFlag = roleId === 0;
-      // 补充设置admin字段，避免下次再次判断
-      localStorage.setItem('admin', adminFlag.toString());
-    }
+    const adminFlag = currentAccountIsAdmin();
     
 
     setIsAdmin(adminFlag);
@@ -125,7 +121,7 @@ export default function H5Layout({
       <header className="bg-white dark:bg-black shadow-sm border-b border-gray-200 dark:border-gray-600 h-14 safe-top flex-shrink-0 flex items-center justify-between px-4 relative z-10">
         <div className="flex items-center gap-2">
           <Logo size={20} />
-          <h1 className="text-sm font-bold text-foreground">{siteConfig.name}</h1>
+          <h1 className="text-sm font-bold text-foreground">{siteName}</h1>
         </div>
 
         <div className="flex items-center gap-2">

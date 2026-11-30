@@ -3,7 +3,7 @@ package com.admin.service.impl;
 import com.admin.common.dto.ForwardChainProbeStatus;
 import com.admin.entity.ForwardChain;
 import com.admin.mapper.ForwardChainMapper;
-import com.alibaba.fastjson.JSONArray;
+import com.alibaba.fastjson2.JSONArray;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 

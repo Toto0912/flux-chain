@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 import (
@@ -137,11 +139,23 @@ func serve(conn *net.UDPConn, key []byte) error {
 	var packet [packetLen + 1]byte
 	var control [96]byte
 	limiter := rateLimiter{perIP: make(map[netip.Addr]int)}
+	var sendErrors uint64
+	var lastError time.Time
+	var delay time.Duration
 	for {
 		n, controlLen, _, peer, err := conn.ReadMsgUDP(packet[:], control[:])
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			if ne, ok := err.(net.Error); ok && ne.Temporary() {
+				delay = min(max(5*time.Millisecond, delay*2), time.Second)
+				time.Sleep(delay)
+				continue
+			}
 			return err
 		}
+		delay = 0
 		now := time.Now().Unix()
 		reply, ok := verifyAndBuildReply(packet[:n], key, now)
 		if !ok {
@@ -150,16 +164,40 @@ func serve(conn *net.UDPConn, key []byte) error {
 		if !limiter.allow(now, peer) {
 			continue
 		}
-		_, _, _ = conn.WriteMsgUDP(reply, replyControl(control[:controlLen], peer.IP.To4() != nil), peer)
+		source := replyControl(control[:controlLen], peer.IP.To4() != nil)
+		if len(source) == 0 && conn.LocalAddr().(*net.UDPAddr).IP.IsUnspecified() {
+			err = errors.New("missing reply source")
+		} else {
+			_, _, err = conn.WriteMsgUDP(reply, source, peer)
+		}
+		if err != nil {
+			sendErrors++
+			if time.Since(lastError) >= time.Minute {
+				log.Printf("UDP echo send failed, total=%d: %v", sendErrors, err)
+				lastError = time.Now()
+			}
+		}
 	}
 }
 
 func enablePacketInfo(network, _ string, raw syscall.RawConn) error {
 	var socketErr error
 	if err := raw.Control(func(fd uintptr) {
-		socketErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_PKTINFO, 1)
-		if socketErr == nil && network == "udp6" {
+		if network == "udp6" {
+			only, err := syscall.GetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_V6ONLY)
+			if err != nil {
+				socketErr = err
+				return
+			}
+			if only == 0 {
+				socketErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_PKTINFO, 1)
+			}
+			if socketErr != nil {
+				return
+			}
 			socketErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_RECVPKTINFO, 1)
+		} else {
+			socketErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_PKTINFO, 1)
 		}
 	}); err != nil {
 		return err
@@ -179,7 +217,10 @@ func replyControl(control []byte, ipv4 bool) []byte {
 			copy(message.Data[4:8], message.Data[8:12]) // reply source from ipi_addr
 			return raw
 		}
-		if !ipv4 && message.Header.Level == syscall.IPPROTO_IPV6 && message.Header.Type == syscall.IPV6_PKTINFO {
+		if !ipv4 && message.Header.Level == syscall.IPPROTO_IPV6 && message.Header.Type == syscall.IPV6_PKTINFO && len(message.Data) == 20 {
+			if !net.IP(message.Data[:16]).IsLinkLocalUnicast() {
+				clear(message.Data[16:20])
+			}
 			return raw
 		}
 	}

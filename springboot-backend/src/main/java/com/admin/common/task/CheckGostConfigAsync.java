@@ -42,88 +42,39 @@ public class CheckGostConfigAsync {
      */
     @Async
     public void cleanNodeConfigs(String node_id, GostConfigDto gostConfig) {
-        log.debug("节点 {} 配置详情: {}", node_id, gostConfig);
+        log.debug("收到节点 {} 配置快照", node_id);
         Node node = nodeService.getById(node_id);
         if (node != null) {
-            cleanOrphanedServices(gostConfig, node);
-            cleanOrphanedChains(gostConfig, node);
+            cleanOrphans(gostConfig.getServices(),node,false);
+            cleanOrphans(gostConfig.getChains(),node,true);
             cleanOrphanedLimiters(gostConfig, node);
         }
     }
 
-    /**
-     * 清理孤立的服务
-     */
-    private void cleanOrphanedServices(GostConfigDto gostConfig, Node node) {
-        if (gostConfig.getServices() == null) {
-            return;
-        }
+    @Resource private ForwardIntentService intents;
+    private static final java.util.regex.Pattern MANAGED = java.util.regex.Pattern.compile(
+        "([1-9][0-9]{0,18})_([1-9][0-9]{0,9})_(0|[1-9][0-9]{0,9})_(tcp|udp|tls|chains)");
 
-        for (ConfigItem service : gostConfig.getServices()) {
-            safeExecute(() -> {
-
-                if (!Objects.equals(service.getName(), "web_api")){
-                    String[] serviceIds = parseServiceName(service.getName());
-                    if (serviceIds.length == 4) {
-                        String forwardId = serviceIds[0];
-                        String userId = serviceIds[1];
-                        String userTunnelId = serviceIds[2];
-                        String type = serviceIds[3];
-
-                        if (Objects.equals(type, "tcp")) { // 只处理TCP，避免重复处理
-                            Forward forward = forwardService.getById(forwardId);
-                            if (forward == null) {
-                                log.info("删除孤立的服务: {} (节点: {})", service.getName(), node.getId());
-                                GostDto gostDto = GostUtil.DeleteService(node.getId(), forwardId + "_" + userId + "_" + userTunnelId);
-                                log.debug("删除孤立服务响应: {}", gostDto);
-                            }
-                        }
-
-
-                        if (Objects.equals(type, "tls")) {
-                            Forward forward = forwardService.getById(forwardId);
-                            if (forward == null) {
-                                log.info("删除孤立的服务: {} (节点: {})", service.getName(), node.getId());
-                                GostUtil.DeleteRemoteService(node.getId(), forwardId+"_"+userId+"_"+userTunnelId);
-                            }
-                        }
-
-                    }
-                }
-
-
-            }, "清理服务 " + service.getName());
-        }
-
-    }
-
-    /**
-     * 清理孤立的链
-     */
-    private void cleanOrphanedChains(GostConfigDto gostConfig, Node node) {
-        if (gostConfig.getChains() == null) {
-            return;
-        }
-        
-
-        for (ConfigItem chain : gostConfig.getChains()) {
-            safeExecute(() -> {
-                String[] serviceIds = parseServiceName(chain.getName());
-                if (serviceIds.length == 4) {
-                    String forwardId = serviceIds[0];
-                    String userId = serviceIds[1];
-                    String userTunnelId = serviceIds[2];
-                    String type = serviceIds[3];
-                    
-                    if (Objects.equals(type, "chains")) {
-                        Forward forward = forwardService.getById(forwardId);
-                        if (forward == null) {
-                            log.info("删除孤立的链: {} (节点: {})", chain.getName(), node.getId());
-                            GostUtil.DeleteChains(node.getId(), forwardId+"_"+userId+"_"+userTunnelId);
-                        }
-                    }
-                }
-            }, "清理链 " + chain.getName());
+    private void cleanOrphans(List<ConfigItem> items, Node node, boolean chain){
+        if(items==null)return;
+        for(ConfigItem item:items){
+            if(item==null || item.getName()==null)continue;
+            var match=MANAGED.matcher(item.getName());
+            if(!match.matches() || chain!="chains".equals(match.group(4)))continue;
+            long id;
+            try {
+                id=Long.parseLong(match.group(1));
+                Integer.parseInt(match.group(2)); Integer.parseInt(match.group(3));
+            } catch(NumberFormatException invalid){continue;}
+            if(!intents.claim(id))continue;
+            try {
+                if(forwardService.getById(id)!=null || intents.operation(id)!=null)continue;
+                String name=item.getName();
+                var payload=chain?java.util.Map.of("chain",name):java.util.Map.of("services",List.of(name));
+                GostDto ack=com.admin.common.utils.WebSocketServer.send_msg(node.getId(),payload,chain?"DeleteChains":"DeleteService");
+                log.debug("快照清理节点 {} 资源 {} 结果 {}",node.getId(),name,ack==null?null:ack.getCode());
+            }catch(RuntimeException failure){log.warn("快照清理规则 {} 失败 {}",id,failure.getClass().getSimpleName());}
+            finally{intents.release(id);}
         }
     }
 
@@ -138,11 +89,8 @@ public class CheckGostConfigAsync {
 
         for (ConfigItem limiter : gostConfig.getLimiters()) {
             safeExecute(() -> {
-                SpeedLimit speedLimit = speedLimitService.getById(limiter.getName());
-                if (speedLimit == null) {
-                    log.info("删除孤立的限流器: {} (节点: {})", limiter.getName(), node.getId());
-                    GostUtil.DeleteLimiters(node.getId(), Long.parseLong(limiter.getName()));
-                }
+                if (limiter != null && limiter.getName() != null && limiter.getName().matches("[1-9][0-9]{0,18}"))
+                    speedLimitService.removeStaleDefinition(node.getId(), Long.parseLong(limiter.getName()));
             }, "清理限流器 " + limiter.getName());
         }
     }
@@ -206,10 +154,4 @@ public class CheckGostConfigAsync {
     }
 
 
-    /**
-     * 解析服务名称
-     */
-    private String[] parseServiceName(String serviceName) {
-        return serviceName.split("_");
-    }
 }

@@ -35,6 +35,8 @@ public interface TunnelService extends IService<Tunnel> {
      * @param tunnelUpdateDto 更新数据
      * @return 结果
      */
+    R retryListeners(long id, String generation);
+
     R updateTunnel(TunnelUpdateDto tunnelUpdateDto);
 
     /**

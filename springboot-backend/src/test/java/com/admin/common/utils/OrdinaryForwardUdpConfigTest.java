@@ -2,8 +2,8 @@ package com.admin.common.utils;
 
 import com.admin.common.dto.ForwardTargetHealthConfig;
 import com.admin.entity.Tunnel;
-import com.alibaba.fastjson.JSON;
-import com.alibaba.fastjson.JSONObject;
+import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONObject;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;

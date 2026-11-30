@@ -37,6 +37,7 @@ export const checkNodeStatus = (nodeId?: number) => {
 
 // 隧道CRUD操作 - 全部使用POST请求
 export const createTunnel = (data: any) => Network.post("/tunnel/create", data);
+export const retryTunnelListeners = (id:number,generation:string) => Network.post("/tunnel/retry-listeners", {id,generation});
 export const getTunnelList = () => Network.post("/tunnel/list");
 export const getTunnelById = (id: number) => Network.post("/tunnel/get", { id });
 export const updateTunnel = (data: any) => Network.post("/tunnel/update", data);
@@ -47,6 +48,8 @@ export const diagnoseTunnel = (tunnelId: number) => Network.post("/tunnel/diagno
 export const assignUserTunnel = (data: any) => Network.post("/tunnel/user/assign", data);
 export const getUserTunnelList = (queryData: any = {}) => Network.post("/tunnel/user/list", queryData);
 export const removeUserTunnel = (params: any) => Network.post("/tunnel/user/remove", params);
+export type GrantSpeedSync = { synced: number[]; pending: number[]; paused: number[] };
+export const retryGrantSpeed = (id: number, ruleIds?: number[]) => Network.post<GrantSpeedSync>("/tunnel/user/retry-speed", { id, ruleIds });
 export const updateUserTunnel = (data: any) => Network.post("/tunnel/user/update", data);
 export const userTunnel = () => Network.post("/tunnel/user/tunnel");
 
@@ -55,6 +58,8 @@ export const createForward = (data: any) => Network.post("/forward/create", data
 export const getForwardList = () => Network.post("/forward/list");
 export const updateForward = (data: any) => Network.post("/forward/update", data);
 export const deleteForward = (id: number) => Network.post("/forward/delete", { id });
+export const detachedForwards = (after:number) => Network.get("/forward/pending-cleanup?after="+after);
+export const retireForwardNode = (id:number,nodeId:number) => Network.post("/forward/confirm-retired",{id,nodeId,confirmedRetired:true});
 export const forceDeleteForward = (id: number) => Network.post("/forward/force-delete", { id });
 
 // 转发服务控制操作 - 通过Java后端接口
@@ -77,6 +82,7 @@ export const updateSpeedLimit = (data: any) => Network.post("/speed-limit/update
 export const deleteSpeedLimit = (id: number) => Network.post("/speed-limit/delete", { id });
 
 // 修改密码接口
+export const changeSubscriptionKey = (revoke: boolean) => Network.post("/user/subscription-key", {revoke});
 export const updatePassword = (data: any) => Network.post("/user/updatePassword", data);
 
 // 重置流量接口

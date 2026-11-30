@@ -5,11 +5,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 )
 
 // HTTP2 connection, wrapped up just like a net.Conn
 type conn struct {
+	closeOnce  sync.Once
 	r          io.Reader
 	w          io.Writer
 	remoteAddr net.Addr
@@ -26,18 +28,15 @@ func (c *conn) Write(b []byte) (n int, err error) {
 }
 
 func (c *conn) Close() (err error) {
-	select {
-	case <-c.closed:
-		return
-	default:
+	c.closeOnce.Do(func() {
 		close(c.closed)
-	}
-	if rc, ok := c.r.(io.Closer); ok {
-		err = rc.Close()
-	}
-	if w, ok := c.w.(io.Closer); ok {
-		err = w.Close()
-	}
+		if r, ok := c.r.(io.Closer); ok {
+			err = r.Close()
+		}
+		if w, ok := c.w.(io.Closer); ok {
+			err = w.Close()
+		}
+	})
 	return
 }
 

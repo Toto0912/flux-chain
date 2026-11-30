@@ -86,41 +86,13 @@ export const getCachedConfig = async (key: string): Promise<string | null> => {
 
 // 获取所有配置（优先从缓存）
 export const getCachedConfigs = async (): Promise<Record<string, string>> => {
-  // 尝试从缓存获取所有配置
-  const configKeys = ['app_name'];
-  const cachedConfigs: Record<string, string> = {};
-  let hasCachedData = false;
-
-  configKeys.forEach(key => {
-    const cachedValue = configCache.get(key);
-    if (cachedValue !== null) {
-      cachedConfigs[key] = cachedValue;
-      hasCachedData = true;
-    }
-  });
-
-
-
-  // 从API获取最新配置
-  try {
-    const response = await getConfigs();
-    if (response.code === 0 && response.data) {
-      const configs = { ...response.data };
-      if ('app_name' in configs) configs.app_name = resolveSiteName(configs.app_name);
-      // 将所有配置存入缓存
-      Object.entries(configs).forEach(([key, value]) => {
-        configCache.set(key, value as string);
-      });
-      return configs;
-    }
-  } catch (error) {
-    // API失败时返回缓存的数据
-    if (hasCachedData) {
-      return cachedConfigs;
-    }
+  const response = await getConfigs();
+  if (response.code !== 0 || !response.data || typeof response.data !== 'object') {
+    throw new Error('读取站点配置失败');
   }
-
-  return {};
+  const configs = { ...response.data };
+  if ('app_name' in configs) configs.app_name = resolveSiteName(configs.app_name);
+  return configs;
 };
 
 // 动态更新网站配置
@@ -130,13 +102,14 @@ export const updateSiteConfig = async () => {
       siteConfig.name = appName;
       // 更新页面标题
       document.title = appName;
+      window.dispatchEvent(new CustomEvent('configUpdated', { detail: { changedKeys: ['app_name'] } }));
     }
 };
 
 // 清除配置缓存的工具函数
 // 缓存清除时机：
 // 1. 配置更新时：调用此函数清除所有缓存
-// 2. 退出登录时：safeLogout()中的localStorage.clear()会自动清除
+// 站名属于站点级缓存，可跨登录会话保留。
 export const clearConfigCache = (keys?: string[]) => {
   if (keys && keys.length > 0) {
     // 删除指定的配置缓存

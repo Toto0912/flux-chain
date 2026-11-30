@@ -1,3 +1,4 @@
+import { writeClipboard } from '@/utils/clipboard';
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { Button } from "@heroui/button";
 import { Input } from "@heroui/input";
@@ -76,14 +77,10 @@ export function UdpEchoInstall({
 
   const copyText = async (text: string, ref: RefObject<HTMLTextAreaElement | null>, successMsg: string) => {
     try {
-      await navigator.clipboard.writeText(text);
+      await writeClipboard(ref.current?.value ?? text);
     } catch {
-      ref.current?.focus();
-      ref.current?.select();
-      if (!document.execCommand("copy")) {
-        toast.error("请手动复制已选中的命令");
-        return;
-      }
+      toast.error("请手动复制已选中的命令");
+      return;
     }
     toast.success(successMsg);
   };

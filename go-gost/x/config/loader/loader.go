@@ -2,6 +2,7 @@ package loader
 
 import (
 	"github.com/go-gost/core/logger"
+	"github.com/go-gost/core/service"
 	"github.com/go-gost/x/config"
 	"github.com/go-gost/x/config/parsing"
 	admission_parser "github.com/go-gost/x/config/parsing/admission"
@@ -19,6 +20,7 @@ import (
 	router_parser "github.com/go-gost/x/config/parsing/router"
 	sd_parser "github.com/go-gost/x/config/parsing/sd"
 	service_parser "github.com/go-gost/x/config/parsing/service"
+	"github.com/go-gost/x/config/servicestate"
 	"github.com/go-gost/x/registry"
 )
 
@@ -27,7 +29,28 @@ var (
 )
 
 func Load(cfg *config.Config) error {
-	return defaultLoader.Load(cfg)
+	return servicestate.WithConfigLock(func() error { return defaultLoader.Load(cfg) })
+}
+
+// Reload serializes reading the file, publishing it and rebuilding the registries
+// with panel-side changes. Return only services created by this reload.
+func Reload(read func() (*config.Config, error)) (*config.Config, map[string]service.Service, error) {
+	var cfg *config.Config
+	var services map[string]service.Service
+	err := servicestate.WithConfigLock(func() error {
+		var err error
+		cfg, err = read()
+		if err != nil {
+			return err
+		}
+		config.Set(cfg)
+		if err := defaultLoader.Load(cfg); err != nil {
+			return err
+		}
+		services = registry.ServiceRegistry().GetAll()
+		return nil
+	})
+	return cfg, services, err
 }
 
 type loader struct{}
@@ -217,12 +240,20 @@ func register(cfg *config.Config) error {
 		registry.ServiceRegistry().Unregister(name)
 	}
 	for _, svcCfg := range cfg.Services {
+		if svcCfg != nil && svcCfg.Metadata["paused"] == true {
+			continue
+		}
+		if err := servicestate.ValidateLimiter(svcCfg); err != nil {
+			logger.Default().Warnf("service %s skipped: %v", svcCfg.Name, err)
+			continue
+		}
 		svc, err := service_parser.ParseService(svcCfg)
 		if err != nil {
 			return err
 		}
 		if svc != nil {
 			if err := registry.ServiceRegistry().Register(svcCfg.Name, svc); err != nil {
+				svc.Close()
 				return err
 			}
 		}

@@ -1,4 +1,4 @@
-# FluxChain v1.1.7
+# FluxChain v1.1.8
 
 ## 安装面板
 
@@ -10,7 +10,7 @@
 curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/main/panel_install.sh -o panel_install.sh && sudo bash panel_install.sh
 ```
 
-默认前端端口 `6366`、后端端口 `6365`，安装时可修改。初始账号密码均为 `admin_user`，登录后请修改。
+默认前端端口 `6366`、后端端口 `6365`，安装时可修改。全新安装的管理员账号为 `admin_user`，临时口令保存在安装目录的 `.initial-admin-password`（权限 0600）。首次登录只能修改凭据。已初始化的备份保留原账号和密码；仍使用历史默认口令的管理员可在安装主机运行 `bash panel_install.sh init-admin` 领取临时口令。升级后需重新登录。首次改密前迁移安装目录时，请随数据库安全保存匹配的 `.initial-admin-password`（0600）。若文件遗失但仍持有原临时口令，可按脚本提示在安装主机隐藏输入，恢复权限为 0600 的单行文件（末尾换行可选）。此操作可在面板离线时完成。保留原 `.env` 和数据库卷，在原安装目录执行 `bash panel_install.sh update` 续办。已有面板仍在线时也可直接登录改密。仅恢复数据库无法从摘要还原临时口令。
 
 ### 使用原项目数据库备份
 
@@ -23,7 +23,7 @@ curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/main/pa
 在线安装（替换面板后端地址或 `https://域名` 与节点密钥）：
 
 ```bash
-curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.1.7/install.sh -o install.sh && sudo bash ./install.sh -a '面板地址:6365' -s '节点密钥'
+curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.1.8/install.sh -o install.sh && sudo bash ./install.sh -a '面板地址:6365' -s '节点密钥'
 ```
 
 中国大陆服务器下载较慢时，将同版本 `install.sh` 和 `gost-linux-amd64` 上传至节点同一目录，进入该目录执行；ARM64 改用 `gost-linux-arm64`：
@@ -36,7 +36,7 @@ sudo bash ./install.sh -b ./gost-linux-amd64 -a '面板地址:6365' -s '节点�
 
 ```bash
 # 在线更新：移开脚本同目录中的旧二进制文件
-curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.1.7/install.sh -o install.sh && sudo bash ./install.sh -u
+curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.1.8/install.sh -o install.sh && sudo bash ./install.sh -u
 # 离线更新：上传同版本脚本和新程序后执行
 sudo bash ./install.sh -u -b ./gost-linux-amd64
 ```
@@ -65,10 +65,10 @@ bash build_node.sh amd64 && bash build_node.sh arm64
 
 ## 离线部署
 
-从 [v1.1.7 Release](https://github.com/Toto0912/flux-chain/releases/tag/v1.1.7) 下载 `fluxchain-offline-amd64-v1.1.7.tar.gz` 和 `SHA256SUMS`，上传至服务器当前目录。预装 Docker 和 Compose 后执行：
+从 [v1.1.8 Release](https://github.com/Toto0912/flux-chain/releases/tag/v1.1.8) 下载 `fluxchain-offline-amd64-v1.1.8.tar.gz` 和 `SHA256SUMS`，上传至服务器当前目录。预装 Docker 和 Compose 后执行：
 
 ```bash
-awk '$2 == "fluxchain-offline-amd64-v1.1.7.tar.gz"' SHA256SUMS | sha256sum -c - && tar -xzf fluxchain-offline-amd64-v1.1.7.tar.gz && sudo env PANEL_IMAGE_MODE=load bash panel_install.sh install
+awk '$2 == "fluxchain-offline-amd64-v1.1.8.tar.gz"' SHA256SUMS | sha256sum -c - && tar -xzf fluxchain-offline-amd64-v1.1.8.tar.gz && sudo env PANEL_IMAGE_MODE=load bash panel_install.sh install
 ```
 
 离线包包含面板、MySQL 镜像及部署资源，不包含 Docker/Compose。已有部署请保留 `.env`，将 `install` 改为 `update`。

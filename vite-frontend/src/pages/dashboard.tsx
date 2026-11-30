@@ -1,3 +1,5 @@
+import { isAdmin as currentAccountIsAdmin } from '@/utils/auth';
+import { writeClipboard } from '@/utils/clipboard';
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
 import { Modal, ModalContent, ModalHeader, ModalBody } from "@heroui/modal";
@@ -86,7 +88,7 @@ export default function DashboardPage() {
       const expDate = new Date(userInfo.expTime);
       const now = new Date();
       
-      if (!isNaN(expDate.getTime()) && expDate > now) {
+      if (!isNaN(expDate.getTime())) {
         const diffTime = expDate.getTime() - now.getTime();
         const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
         
@@ -122,7 +124,7 @@ export default function DashboardPage() {
         const expDate = new Date(tunnel.expTime);
         const now = new Date();
         
-        if (!isNaN(expDate.getTime()) && expDate > now) {
+        if (!isNaN(expDate.getTime())) {
           const diffTime = expDate.getTime() - now.getTime();
           const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
           
@@ -168,11 +170,10 @@ export default function DashboardPage() {
     setStatisticsFlows([]);
     
     // 检查用户是否是管理员
-    const adminStatus = localStorage.getItem('admin');
-    setIsAdmin(adminStatus === 'true');
+    setIsAdmin(currentAccountIsAdmin());
     
     loadPackageData();
-    localStorage.setItem('e', '/dashboard');
+
   }, []);
 
   const loadPackageData = async () => {
@@ -387,19 +388,13 @@ export default function DashboardPage() {
     if (resetDay === 0) return '不重置';
     
     const now = new Date();
-    const currentDay = now.getDate();
-    
-    let daysUntilReset;
-    if (resetDay > currentDay) {
-      daysUntilReset = resetDay - currentDay;
-    } else if (resetDay < currentDay) {
-      const nextMonth = new Date(now.getFullYear(), now.getMonth() + 1, resetDay);
-      const diffTime = nextMonth.getTime() - now.getTime();
-      daysUntilReset = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-    } else {
-      daysUntilReset = 0;
-    }
-    
+    const dayInMonth = (month: number) => new Date(now.getFullYear(), month,
+      Math.min(resetDay, new Date(now.getFullYear(), month + 1, 0).getDate()));
+    const month = now.getMonth();
+    const next = now.getDate() <= dayInMonth(month).getDate() ? dayInMonth(month) : dayInMonth(month + 1);
+    const dayNumber = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000;
+    const daysUntilReset = dayNumber(next) - dayNumber(now);
+
     if (daysUntilReset === 0) {
       return '今日重置';
     } else if (daysUntilReset === 1) {
@@ -534,7 +529,7 @@ export default function DashboardPage() {
 
   const copyToClipboard = async (text: string) => {
     try {
-      await navigator.clipboard.writeText(text);
+      await writeClipboard(text);
       toast.success(`已复制`);
     } catch (error) {
       toast.error('复制失败');
@@ -875,21 +870,19 @@ export default function DashboardPage() {
                             <div>
                               <h4 className="font-medium text-foreground text-sm mb-2 truncate">{forward.name}</h4>
                               <div className="space-y-1">
-                                <code 
-                                  className={`block px-2 py-1 bg-green-100 dark:bg-green-500/20 text-green-700 dark:text-green-300 rounded font-mono text-xs truncate ${hasMultipleIps(forward.inIp) ? 'cursor-pointer hover:bg-green-200 dark:hover:bg-green-500/30' : ''}`}
+                                <button type="button" disabled={!hasMultipleIps(forward.inIp)} className={`block px-2 py-1 bg-green-100 dark:bg-green-500/20 text-green-700 dark:text-green-300 rounded font-mono text-xs truncate ${hasMultipleIps(forward.inIp) ? 'cursor-pointer hover:bg-green-200 dark:hover:bg-green-500/30' : ''}`}
                                   onClick={() => hasMultipleIps(forward.inIp) && showAddressModal(forward.inIp, forward.inPort, '入口地址')}
                                   title={formatInAddress(forward.inIp, forward.inPort)}
                                 >
                                   {formatInAddress(forward.inIp, forward.inPort)}
-                                </code>
+                                </button>
                                 <div className="text-center text-default-400 text-xs">↓</div>
-                                <code 
-                                  className={`block px-2 py-1 bg-blue-100 dark:bg-blue-500/20 text-blue-700 dark:text-blue-300 rounded font-mono text-xs truncate ${hasMultipleRemoteAddresses(forward.remoteAddr) ? 'cursor-pointer hover:bg-blue-200 dark:hover:bg-blue-500/30' : ''}`}
+                                <button type="button" disabled={!hasMultipleRemoteAddresses(forward.remoteAddr)} className={`block px-2 py-1 bg-blue-100 dark:bg-blue-500/20 text-blue-700 dark:text-blue-300 rounded font-mono text-xs truncate ${hasMultipleRemoteAddresses(forward.remoteAddr) ? 'cursor-pointer hover:bg-blue-200 dark:hover:bg-blue-500/30' : ''}`}
                                   onClick={() => hasMultipleRemoteAddresses(forward.remoteAddr) && showRemoteAddressModal(forward.remoteAddr, '出口地址')}
                                   title={formatRemoteAddress(forward.remoteAddr)}
                                 >
                                   {formatRemoteAddress(forward.remoteAddr)}
-                                </code>
+                                </button>
                               </div>
                             </div>
                             

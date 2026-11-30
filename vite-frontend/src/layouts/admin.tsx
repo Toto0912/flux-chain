@@ -1,3 +1,5 @@
+import { isAdmin as currentAccountIsAdmin } from '@/utils/auth';
+import { useSiteName } from "@/config/use-site-name";
 import { ProductAttribution } from '@/components/product-attribution';
 import React, { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
@@ -31,6 +33,7 @@ export default function AdminLayout({
 }: {
   children: React.ReactNode;
 }) {
+  const siteName = useSiteName();
   const navigate = useNavigate();
   const location = useLocation();
   const { isOpen, onOpen, onOpenChange } = useDisclosure();
@@ -142,13 +145,7 @@ export default function AdminLayout({
     const name = localStorage.getItem('name') || 'Admin';
     
     // 兼容处理：如果没有admin字段，根据role_id判断（0为管理员）
-    let adminFlag = localStorage.getItem('admin') === 'true';
-    if (localStorage.getItem('admin') === null) {
-      const roleId = parseInt(localStorage.getItem('role_id') || '1', 10);
-      adminFlag = roleId === 0;
-      // 补充设置admin字段，避免下次再次判断
-      localStorage.setItem('admin', adminFlag.toString());
-    }
+    const adminFlag = currentAccountIsAdmin();
     
     setUsername(name);
     setIsAdmin(adminFlag);
@@ -256,7 +253,7 @@ export default function AdminLayout({
           <div className={`flex ${isMobile ? 'min-h-screen' : 'h-screen'} bg-gray-100 dark:bg-black`}>
       {/* 移动端遮罩层 */}
       {isMobile && mobileMenuVisible && (
-        <div 
+        <button type="button" aria-label="关闭移动菜单"
           className="fixed inset-0 backdrop-blur-sm bg-white/50 dark:bg-black/30 z-40"
           onClick={hideMobileMenu}
         />
@@ -281,7 +278,7 @@ export default function AdminLayout({
            <div className="flex items-center gap-2 w-full">
              <Logo size={24} />
              <div className="flex-1 min-w-0">
-               <h1 className="text-sm font-bold text-foreground overflow-hidden whitespace-nowrap">{siteConfig.name}</h1>
+               <h1 className="text-sm font-bold text-foreground overflow-hidden whitespace-nowrap">{siteName}</h1>
                <p className="text-xs text-default-500">v{siteConfig.version}</p>
              </div>
            </div>

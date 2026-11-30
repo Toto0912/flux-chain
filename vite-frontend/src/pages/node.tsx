@@ -1,3 +1,5 @@
+import { writeClipboard } from '@/utils/clipboard';
+import { formatBytes } from '@/utils/fields';
 import { useState, useEffect, useRef } from "react";
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
@@ -37,6 +39,8 @@ interface Node {
   connectionStatus: 'online' | 'offline';
   systemInfo?: {
     cpuUsage: number;
+    withheldInput: number;
+    withheldOutput: number;
     memoryUsage: number;
     uploadTraffic: number;
     downloadTraffic: number;
@@ -94,6 +98,7 @@ export default function NodePage() {
   const websocketRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<NodeJS.Timeout | null>(null);
   const reconnectAttemptsRef = useRef(0);
+  const duringLoad = useRef<Map<string, any[]> | null>(null);
   const maxReconnectAttempts = 5;
 
   useEffect(() => {
@@ -101,28 +106,35 @@ export default function NodePage() {
     initWebSocket();
     
     return () => {
+      duringLoad.current = null;
       closeWebSocket();
     };
   }, []);
 
   // 加载节点列表
   const loadNodes = async () => {
+    const pending = new Map<string, any[]>();
+    duringLoad.current = pending;
     setLoading(true);
     try {
       const res = await getNodeList();
+      if (duringLoad.current !== pending) return;
       if (res.code === 0) {
-        setNodeList(res.data.map((node: any) => ({
+        setNodeList(prev => res.data.map((node: any) => ({
           ...node,
           connectionStatus: node.status === 1 ? 'online' : 'offline',
-          systemInfo: null,
+          systemInfo: node.status === 1 ? prev.find(old => old.id === node.id)?.systemInfo ?? null : null,
           copyLoading: false
         })));
+        duringLoad.current = null;
+        pending.forEach(events => events.forEach(handleWebSocketMessage));
       } else {
         toast.error(res.msg || '加载节点列表失败');
       }
     } catch (error) {
       toast.error('网络错误，请重试');
     } finally {
+      if (duringLoad.current === pending) duringLoad.current = null;
       setLoading(false);
     }
   };
@@ -141,7 +153,10 @@ export default function NodePage() {
     
     // 构建WebSocket URL，使用axios的baseURL
     const baseUrl = axios.defaults.baseURL || (import.meta.env.VITE_API_BASE ? `${import.meta.env.VITE_API_BASE}/api/v1/` : '/api/v1/');
-    const wsUrl = baseUrl.replace(/^http/, 'ws').replace(/\/api\/v1\/$/, '') + `/system-info?type=0&secret=${localStorage.getItem('token')}`;
+    const wsUrl = new URL(baseUrl, window.location.href);
+    wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+    wsUrl.pathname = wsUrl.pathname.replace(/\/api\/v1\/?$/, '') + '/system-info';
+    wsUrl.search = new URLSearchParams({ type: '0', secret: localStorage.getItem('token') || '' }).toString();
     
     try {
       websocketRef.current = new WebSocket(wsUrl);
@@ -176,6 +191,21 @@ export default function NodePage() {
   const handleWebSocketMessage = (data: any) => {
     const { id, type, data: messageData } = data;
     
+    if (type !== 'status' && type !== 'info') return;
+    let systemInfo: any;
+    if (type === 'info') {
+      try { systemInfo = typeof messageData === 'string' ? JSON.parse(messageData) : messageData; }
+      catch { return; }
+      if (!['cpu_usage', 'memory_usage', 'bytes_transmitted', 'bytes_received', 'uptime'].every(
+        key => typeof systemInfo?.[key] === 'number' && Number.isFinite(systemInfo[key]) && systemInfo[key] >= 0
+      )) return;
+    } else if (messageData !== 0 && messageData !== 1) return;
+    if (duringLoad.current) {
+      const recent = duringLoad.current.get(String(id)) || [];
+      if (type === 'status' && messageData === 0) recent.length = 0;
+      recent.push(data);
+      duringLoad.current.set(String(id), recent.slice(-2));
+    }
     if (type === 'status') {
       setNodeList(prev => prev.map(node => {
         if (node.id == id) {
@@ -191,13 +221,6 @@ export default function NodePage() {
       setNodeList(prev => prev.map(node => {
         if (node.id == id) {
           try {
-            let systemInfo;
-            if (typeof messageData === 'string') {
-              systemInfo = JSON.parse(messageData);
-            } else {
-              systemInfo = messageData;
-            }
-            
             const currentUpload = parseInt(systemInfo.bytes_transmitted) || 0;
             const currentDownload = parseInt(systemInfo.bytes_received) || 0;
             const currentUptime = parseInt(systemInfo.uptime) || 0;
@@ -232,6 +255,8 @@ export default function NodePage() {
               ...node,
               connectionStatus: 'online',
               systemInfo: {
+                withheldInput: Number(systemInfo.withheld_input) || 0,
+                withheldOutput: Number(systemInfo.withheld_output) || 0,
                 cpuUsage: parseFloat(systemInfo.cpu_usage) || 0,
                 memoryUsage: parseFloat(systemInfo.memory_usage) || 0,
                 uploadTraffic: currentUpload,
@@ -252,10 +277,12 @@ export default function NodePage() {
 
   // 尝试重新连接
   const attemptReconnect = () => {
+    if (reconnectTimerRef.current) return;
     if (reconnectAttemptsRef.current < maxReconnectAttempts) {
       reconnectAttemptsRef.current++;
       
       reconnectTimerRef.current = setTimeout(() => {
+        reconnectTimerRef.current = null;
         initWebSocket();
       }, 3000 * reconnectAttemptsRef.current);
     }
@@ -284,25 +311,10 @@ export default function NodePage() {
       websocketRef.current = null;
     }
     
-    setNodeList(prev => prev.map(node => ({
-      ...node,
-      connectionStatus: 'offline',
-      systemInfo: null
-    })));
+    duringLoad.current = null;
   };
 
-
-  
-  // 格式化速度
-  const formatSpeed = (bytesPerSecond: number): string => {
-    if (bytesPerSecond === 0) return '0 B/s';
-    
-    const k = 1024;
-    const sizes = ['B/s', 'KB/s', 'MB/s', 'GB/s', 'TB/s'];
-    const i = Math.floor(Math.log(bytesPerSecond) / Math.log(k));
-    
-    return parseFloat((bytesPerSecond / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-  };
+  const formatSpeed = (value: number) => formatBytes(value, true);
 
   // 格式化开机时间
   const formatUptime = (seconds: number): string => {
@@ -322,15 +334,7 @@ export default function NodePage() {
   };
 
   // 格式化流量
-  const formatTraffic = (bytes: number): string => {
-    if (bytes === 0) return '0 B';
-    
-    const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-  };
+  const formatTraffic = (value: number) => formatBytes(value);
 
   // 获取进度条颜色
   const getProgressColor = (value: number, offline = false): "default" | "primary" | "secondary" | "success" | "warning" | "danger" => {
@@ -499,7 +503,7 @@ export default function NodePage() {
   // 手动复制安装命令
   const handleManualCopy = async (command: string, label: string) => {
     try {
-      await navigator.clipboard.writeText(command);
+      await writeClipboard(command);
       toast.success(`${label}已复制到剪贴板`);
     } catch (error) {
       toast.error('复制失败，请手动选择文本复制');
@@ -693,6 +697,8 @@ export default function NodePage() {
                     </div>
                   </div>
 
+                  {node.systemInfo && (node.systemInfo.withheldInput > 0 || node.systemInfo.withheldOutput > 0) &&
+                    <p className="text-sm text-warning">本次节点运行待核账 · 入 {formatTraffic(node.systemInfo.withheldInput)} / 出 {formatTraffic(node.systemInfo.withheldOutput)}</p>}
                   {/* 系统监控 */}
                   <div className="space-y-3 mb-4">
                     <div className="grid grid-cols-2 gap-3">
@@ -1015,7 +1021,7 @@ export default function NodePage() {
                   <h2 className="text-xl font-bold">确认删除</h2>
                 </ModalHeader>
                 <ModalBody>
-                  <p>确定要删除节点 <strong>"{nodeToDelete?.name}"</strong> 吗？</p>
+                  <p>确定要删除节点 <strong>“{nodeToDelete?.name}”</strong> 吗？</p>
                   <p className="text-small text-default-500">此操作不可恢复，请谨慎操作。</p>
                 </ModalBody>
                 <ModalFooter>

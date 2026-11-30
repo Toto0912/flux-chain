@@ -17,8 +17,8 @@ import com.admin.mapper.ForwardMapper;
 import com.admin.service.*;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
-import com.alibaba.fastjson.JSON;
-import com.alibaba.fastjson.JSONObject;
+import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONObject;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.BeanUtils;
@@ -72,6 +72,13 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
     private static final long BYTES_TO_GB = 1024L * 1024L * 1024L;
 
     private final ConcurrentHashMap<Integer, Long> userDiagnoseCooldowns = new ConcurrentHashMap<>();
+    @Resource private com.admin.mapper.SpeedLimitMapper speedLimits;
+    @Resource private com.admin.service.ForwardIntentService intents;
+
+    private boolean invalidGrantLimiter(UserTunnel grant) {
+        return grant != null && grant.getSpeedId() != null && speedLimits.forTunnel(grant.getSpeedId(), grant.getTunnelId()) == null;
+    }
+    @Resource @org.springframework.context.annotation.Lazy private com.admin.service.QuotaPauseService quotaPauses;
     private final Set<Integer> activeUserDiagnoses = ConcurrentHashMap.newKeySet();
     private LongSupplier clock = System::currentTimeMillis;
 
@@ -112,6 +119,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         if (permissionResult.isHasError()) {
             return R.err(permissionResult.getErrorMessage());
         }
+        forwardDto.setRemoteAddr(com.admin.common.utils.ForwardDestination.normalizeList(forwardDto.getRemoteAddr()));
         String targetError = targetListLimitError(forwardDto.getRemoteAddr(), null);
         if (targetError != null) return R.err(targetError);
 
@@ -128,19 +136,20 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         if (nodeError != null) return R.err(nodeError);
         String capacityError = targetHealthCapacityError(forward, tunnel, null);
         if (capacityError != null) return R.err(capacityError);
-        if (!this.save(forward)) {
-            return R.err("端口转发创建失败");
-        }
-
-        // 7. 调用Gost服务创建转发
-        R gostResult = createGostServices(forward, tunnel, permissionResult.getLimiter(), nodeInfo, permissionResult.getUserTunnel());
-
-        if (gostResult.getCode() != 0) {
-            this.removeById(forward.getId());
-            return gostResult;
-        }
-
-        return R.ok();
+        UserTunnel grant=permissionResult.getUserTunnel();
+        if (invalidGrantLimiter(grant)) return R.err("授权限速已失效，请更换或清除");
+        String unavailable=preflight(null,tunnel,false);
+        if(unavailable!=null)return R.err(unavailable);
+        String token=intents.create(forward,tunnel,grant);
+        if(token==null)return R.err("账号或授权已到期、额度用尽或转发数量已满");
+        try {
+            R result=createGostServices(forward,tunnel,permissionResult.getLimiter(),nodeInfo,grant);
+            if(result.getCode()!=0)return result;
+            boolean active=intents.finishCreation(forward,tunnel,grant,token,()->update(
+                new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                    .eq("id",forward.getId()).eq("status",-3).set("status",1)));
+            return active?R.ok():R.err("创建期间资格已变更，节点配置等待清理");
+        } finally {intents.release(forward.getId());}
     }
 
     @Override
@@ -154,6 +163,11 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             forwardList = baseMapper.selectAllForwardsWithTunnel();
         }
 
+        for (ForwardWithTunnelDto row : forwardList) {
+            row.setRecoveryEligible(currentUser.getRoleId() == ADMIN_ROLE_ID && "remove".equals(row.getOperationType()) && Objects.equals(row.getStatus(), -3) && !intents.offlineRemaining(row.getId()).isEmpty());
+            if (Objects.equals(row.getStatus(), -2) || Objects.equals(row.getStatus(), -3))
+                row.setPendingReason(quotaPauses.pendingReason(row.getId()));
+        }
         return R.ok(forwardList);
     }
 
@@ -184,67 +198,26 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             return R.err("隧道已禁用，无法更新转发");
         }
         boolean tunnelChanged = isTunnelChanged(existForward, forwardUpdateDto);
-        // 4. 检查权限和限制
-        UserPermissionResult permissionResult = null;
-        if (tunnelChanged) {
-            if (currentUser.getRoleId() == ADMIN_ROLE_ID) {
-                // 管理员操作自己的转发时，不需要检查权限限制
-                if (Objects.equals(currentUser.getUserId(), existForward.getUserId())) {
-                    permissionResult = UserPermissionResult.success(null, null);
-                } else {
-                    // 管理员操作用户转发时，需要检查原用户是否有新隧道权限
-                    // 获取原转发用户的信息
-                    User originalUser = userService.getById(existForward.getUserId());
-                    if (originalUser == null) {
-                        return R.err("用户不存在");
-                    }
-
-                    // 检查原用户是否有新隧道权限
-                    UserTunnel userTunnel = getUserTunnel(existForward.getUserId(), tunnel.getId().intValue());
-                    if (userTunnel == null) {
-                        return R.err("用户没有该隧道权限");
-                    }
-
-                    if (userTunnel.getStatus() != 1) {
-                        return R.err("隧道被禁用");
-                    }
-
-                    // 检查隧道权限到期时间
-                    if (userTunnel.getExpTime() != null && userTunnel.getExpTime() <= System.currentTimeMillis()) {
-                        return R.err("用户的该隧道权限已到期");
-                    }
-
-                    // 检查原用户的流量和转发数量限制
-                    R quotaCheckResult = checkForwardQuota(existForward.getUserId(), tunnel.getId().intValue(), userTunnel, originalUser, forwardUpdateDto.getId());
-                    if (quotaCheckResult.getCode() != 0) {
-                        return R.err("用户" + quotaCheckResult.getMsg());
-                    }
-
-                    permissionResult = UserPermissionResult.success(userTunnel.getSpeedId(), userTunnel);
-                }
-            } else {
-                // 普通用户检查自己的权限
-                permissionResult = checkUserPermissions(currentUser, tunnel, forwardUpdateDto.getId());
-                if (permissionResult.isHasError()) {
-                    return R.err(permissionResult.getErrorMessage());
-                }
+        boolean repair = Objects.equals(existForward.getStatus(), FORWARD_STATUS_ERROR);
+        if (!repair && !Objects.equals(existForward.getStatus(), FORWARD_STATUS_ACTIVE)) {
+            return R.err("仅运行中的转发可以编辑，请先恢复服务");
+        }
+        User owner = userService.getById(existForward.getUserId());
+        if (owner == null || !Objects.equals(owner.getStatus(), 1)) return R.err("转发所属账号已停用");
+        UserTunnel userTunnel = getUserTunnel(existForward.getUserId(), tunnel.getId().intValue());
+        if (!Objects.equals(owner.getRoleId(), ADMIN_ROLE_ID) || userTunnel != null) {
+            R allowed = checkUserFlowLimits(existForward.getUserId(), tunnel);
+            if (allowed.getCode() != 0) return allowed;
+            if (tunnelChanged) {
+                long occupied = count(new QueryWrapper<Forward>().eq("user_id", owner.getId())
+                        .eq("tunnel_id", tunnel.getId()).ne("id", existForward.getId()));
+                if (occupied >= userTunnel.getNum()) return R.err("目标隧道转发数量已达上限");
             }
         }
-
-        // 5. 获取UserTunnel（即使隧道未变化也需要获取，用于构建服务名称）
-        UserTunnel userTunnel = null;
-        if (currentUser.getRoleId() != ADMIN_ROLE_ID) {
-            userTunnel = getUserTunnel(currentUser.getUserId(), tunnel.getId().intValue());
-            if (userTunnel == null) {
-                return R.err("你没有该隧道权限");
-            }
-        } else {
-            // 管理员用户也需要获取UserTunnel（如果存在的话），用于构建正确的服务名称
-            // 通过forward记录获取原始的用户ID
-            userTunnel = getUserTunnel(existForward.getUserId(), tunnel.getId().intValue());
-        }
+        Integer limiter = userTunnel == null ? null : userTunnel.getSpeedId();
 
         // 6. 更新Forward对象
+        forwardUpdateDto.setRemoteAddr(com.admin.common.utils.ForwardDestination.normalizeList(forwardUpdateDto.getRemoteAddr()));
         String targetError = targetListLimitError(forwardUpdateDto.getRemoteAddr(), existForward.getRemoteAddr());
         if (targetError != null) return R.err(targetError);
         Forward updatedForward = updateForwardEntity(forwardUpdateDto, existForward, tunnel);
@@ -258,27 +231,38 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         String capacityError = targetHealthCapacityError(updatedForward, tunnel, existForward);
         if (capacityError != null) return R.err(capacityError);
 
-        // 8. 调用Gost服务更新转发
-        R gostResult;
-        if (tunnelChanged) {
-            // 隧道变化时：先删除原配置，再创建新配置
-            gostResult = updateGostServicesWithTunnelChange(existForward, updatedForward, tunnel, permissionResult != null ? permissionResult.getLimiter() : null, nodeInfo, userTunnel);
-        } else {
-            // 隧道未变化时：直接更新配置
-            gostResult = updateGostServices(updatedForward, tunnel, permissionResult != null ? permissionResult.getLimiter() : null, nodeInfo, userTunnel);
-        }
-
-        if (gostResult.getCode() != 0) {
-            return gostResult;
-        }
-        updatedForward.setStatus(1);
-        // 9. 保存更新
-        boolean result = this.updateById(updatedForward);
-        return result ? R.ok("端口转发更新成功") : R.err("端口转发更新失败");
+        Tunnel oldTunnel=tunnelChanged?tunnelService.getById(existForward.getTunnelId()):tunnel;
+        UserTunnel oldGrant=tunnelChanged?getUserTunnel(owner.getId().intValue(),existForward.getTunnelId()):userTunnel;
+        if(oldTunnel==null || oldGrant==null && !Objects.equals(owner.getRoleId(),0))return R.err("原隧道或授权不存在");
+        if (invalidGrantLimiter(userTunnel)) return R.err("授权限速已失效，请更换或清除");
+        String unavailable=preflight(oldTunnel,tunnel,true);
+        if(unavailable!=null)return R.err(unavailable);
+        if(!intents.claim(existForward.getId()))return R.err("该转发正在同步");
+        try {
+            String token=intents.begin(existForward,tunnel,userTunnel,intents.end(existForward,oldTunnel,oldGrant),updatedForward);
+            if(token==null)return R.err("转发状态或授权已变更");
+            R deployed;
+            if(tunnelChanged || repair){
+                deployed=updateGostServicesWithTunnelChange(existForward,updatedForward,tunnel,limiter,nodeInfo,userTunnel);
+            }else deployed=updateGostServices(updatedForward,tunnel,limiter,nodeInfo,userTunnel);
+            if (deployed.getCode()==422 && !repair && !tunnelChanged && tunnel.getType()==1) {
+                // No remote write occurred. Stop the old service through quota reconciliation
+                // when its required limiter is unavailable, retaining the editable configuration.
+                intents.finish(existForward,tunnel,userTunnel,token,()->update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                        .eq("id",existForward.getId()).eq("status",-3).set("status",-2)));
+            }
+            if(deployed.getCode()!=0)return deployed;
+            updatedForward.setStatus(FORWARD_STATUS_ACTIVE);
+            updatedForward.setInFlow(null);
+            updatedForward.setOutFlow(null);
+            boolean saved=intents.finish(existForward,tunnel,userTunnel,token,()->update(updatedForward,
+                    new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>().eq("id",updatedForward.getId()).eq("status",-3).set(updatedForward.getOutPort()==null,"out_port",null)));
+            return saved?R.ok("端口转发更新成功"):R.err("授权或操作已变更，节点将同步暂停");
+        } finally{intents.release(existForward.getId());}
     }
 
     @Override
-    @SerializeNodePorts
+    @SerializeNodePorts(boundedWait = true)
     public R deleteForward(Long id) {
         // 1. 获取当前用户信息
         UserInfo currentUser = getCurrentUserInfo();
@@ -289,43 +273,34 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             return R.err("端口转发不存在");
         }
 
-        // 3. 获取隧道信息
-        Tunnel tunnel = validateTunnel(forward.getTunnelId());
-        if (tunnel == null) {
-            return R.err("隧道不存在");
-        }
-
-        // 4. 权限检查（仅普通用户需要）
-        UserTunnel userTunnel = null;
-        if (currentUser.getRoleId() != ADMIN_ROLE_ID) {
-            userTunnel = getUserTunnel(currentUser.getUserId(), tunnel.getId().intValue());
-            if (userTunnel == null) {
-                return R.err("你没有该隧道权限");
+        var activeRemoval = intents.operation(id);
+        if (activeRemoval != null && "remove".equals(activeRemoval.type())) return R.err(202,"删除已受理，正在等待节点确认");
+        if(!intents.claim(id))return R.err("规则正在同步，请稍后重试");
+        try {
+            forward=validateForwardExists(id,currentUser);
+            if(forward==null)return R.err("端口转发不存在");
+            if(intents.operation(id)!=null || List.of(-2,-3).contains(forward.getStatus()))return R.err("规则待同步，请等待节点确认");
+            Tunnel tunnel=validateTunnel(forward.getTunnelId());
+            if(tunnel==null)return R.err("隧道不存在");
+            UserTunnel grant=getUserTunnel(forward.getUserId(),forward.getTunnelId());
+            if (grant == null) {
+                User owner = userService.getById(forward.getUserId());
+                if (owner == null || !Objects.equals(owner.getRoleId(), ADMIN_ROLE_ID)) {
+                    return R.err("无法确定转发所属授权，请联系管理员");
+                }
             }
-        } else {
-            // 管理员删除用户记录时，需要获取对应的UserTunnel用于构建正确的服务名称
-            userTunnel = getUserTunnel(forward.getUserId(), tunnel.getId().intValue());
-        }
-
-        // 5. 获取所需的节点信息
-        NodeInfo nodeInfo = getRequiredNodes(tunnel);
-        if (nodeInfo.isHasError()) {
-            return R.err(nodeInfo.getErrorMessage());
-        }
-
-        // 6. 调用Gost服务删除转发
-        R gostResult = deleteGostServices(forward, tunnel, nodeInfo, userTunnel);
-        if (gostResult.getCode() != 0) {
-            return gostResult;
-        }
-
-        // 7. 删除转发记录
-        boolean result = this.removeById(id);
-        if (result) {
-            return R.ok("端口转发删除成功");
-        } else {
-            return R.err("端口转发删除失败");
-        }
+            String unavailable=preflight(tunnel,null,false);
+            if (unavailable != null) {
+                R refusal = R.err(unavailable);
+                if (Objects.equals(currentUser.getRoleId(), ADMIN_ROLE_ID)) refusal.setData(Map.of("forceEligible", true));
+                return refusal;
+            }
+            String token=intents.beginRemoval(forward,tunnel,grant);
+            if(token==null)return R.err("规则状态已变化，请等待同步");
+            var op=intents.operation(id);
+            if (!com.admin.common.utils.WebSocketServer.withCleanupBudget(() -> quotaPauses.cleanForRemoval(id, op))) return R.err(202, "删除已受理，正在等待节点确认");
+            return intents.settled(forward,op)?R.ok("端口转发删除成功"):R.err("规则状态已变化，已保留规则及计数");
+        } finally {intents.release(id);}
     }
 
     @Override
@@ -343,30 +318,17 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
     @Override
     @SerializeNodePorts
     public R forceDeleteForward(Long id) {
-        // 1. 获取当前用户信息
-        UserInfo currentUser = getCurrentUserInfo();
-
-        // 2. 检查转发是否存在且用户有权限操作
-        Forward forward = validateForwardExists(id, currentUser);
-        if (forward == null) {
-            return R.err("端口转发不存在");
-        }
-        if (currentUser.getRoleId() != ADMIN_ROLE_ID && mayBeRunningHealthChecks(forward)) {
-            return R.err("请先暂停或正常删除启用了目标健康检查的转发。节点不可用时，请联系管理员处理");
-        }
-
-        // 3. 直接删除转发记录，跳过GOST服务删除
-        boolean result = this.removeById(id);
-        if (result) {
-            return R.ok("端口转发强制删除成功");
-        } else {
-            return R.err("端口转发强制删除失败");
-        }
+        UserInfo currentUser=getCurrentUserInfo();
+        if(!Objects.equals(currentUser.getRoleId(),ADMIN_ROLE_ID))return R.err(403,"仅管理员可以强制删除");
+        Forward rule=validateForwardExists(id,currentUser);
+        if(rule==null)return R.err("端口转发不存在");
+        if(!intents.claim(id))return R.err("规则操作正在执行，请稍后重试");
+        try {intents.detach(rule,java.util.Set.of());}
+        finally {intents.release(id);}
+        quotaPauses.pausePending(id);
+        return R.ok(intents.operation(id)==null?"规则及节点资源已移除":"规则已移除，节点待清理");
     }
 
-    /**
-     * 改变转发状态（暂停/恢复）
-     */
     private R changeForwardStatus(Long id, int targetStatus, String operation) {
         // 1. 获取当前用户信息
         UserInfo currentUser = getCurrentUserInfo();
@@ -390,43 +352,19 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             return R.err("隧道不存在");
         }
 
-        // 4. 恢复服务时需要额外检查
-        UserTunnel userTunnel = null;
+        if (List.of(-2,-3).contains(forward.getStatus())) {
+            return R.err("此转发正在同步暂停，请稍后重试");
+        }
+        User owner = userService.getById(forward.getUserId());
+        UserTunnel userTunnel = getUserTunnel(forward.getUserId(), tunnel.getId().intValue());
+        if (owner == null || userTunnel == null && !Objects.equals(owner.getRoleId(), ADMIN_ROLE_ID))
+            return R.err("转发所属账号或授权不存在");
         if (targetStatus == FORWARD_STATUS_ACTIVE) {
-            if (tunnel.getStatus() != TUNNEL_STATUS_ACTIVE) {
-                return R.err("隧道已禁用，无法恢复服务");
+            if (!Objects.equals(tunnel.getStatus(), TUNNEL_STATUS_ACTIVE)) return R.err("隧道已禁用");
+            if (userTunnel != null) {
+                R allowed = checkUserFlowLimits(forward.getUserId(), tunnel);
+                if (allowed.getCode() != 0) return allowed;
             }
-
-            // 普通用户需要检查流量和账户状态
-            if (currentUser.getRoleId() != ADMIN_ROLE_ID) {
-                R flowCheckResult = checkUserFlowLimits(currentUser.getUserId(), tunnel);
-                if (flowCheckResult.getCode() != 0) {
-                    return flowCheckResult;
-                }
-
-                userTunnel = getUserTunnel(currentUser.getUserId(), tunnel.getId().intValue());
-                if (userTunnel == null) {
-                    return R.err("你没有该隧道权限");
-                }
-
-                if (userTunnel.getStatus() != 1) {
-                    return R.err("隧道被禁用");
-                }
-            }
-        }
-
-        // 5. 权限检查（仅普通用户需要）
-        if (currentUser.getRoleId() != ADMIN_ROLE_ID && userTunnel == null) {
-            userTunnel = getUserTunnel(currentUser.getUserId(), tunnel.getId().intValue());
-            if (userTunnel == null) {
-                return R.err("你没有该隧道权限");
-            }
-        }
-
-        // 6. 确保获取UserTunnel用于构建服务名称（包括管理员用户）
-        if (userTunnel == null) {
-            // 通过forward记录获取原始的用户ID来查找UserTunnel
-            userTunnel = getUserTunnel(forward.getUserId(), tunnel.getId().intValue());
         }
 
         // 7. 获取所需的节点信息
@@ -444,30 +382,55 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         // 8. 调用Gost服务
         String serviceName = buildServiceName(forward.getId(), forward.getUserId(), userTunnel);
         boolean pause = targetStatus == FORWARD_STATUS_PAUSED;
+        if(!pause && Objects.equals(forward.getStatus(),1))return R.ok("服务已运行");
+        if(!pause && Objects.equals(forward.getStatus(),-1))return R.err("请编辑异常规则并重新部署");
+        if(!pause){
+            if (invalidGrantLimiter(userTunnel)) return R.err("授权限速已失效，请更换或清除");
+            String unavailable=preflight(null,tunnel,false);
+            if(unavailable!=null)return R.err(unavailable);
+        }
+        if(!intents.claim(id))return R.err("该转发正在同步");
+        try {
+        String token=pause?null:intents.begin(forward,tunnel,userTunnel,intents.end(forward,tunnel,userTunnel),forward);
+        if(!pause && token==null)return R.err("转发状态或授权已变更");
         Long entryId = nodeInfo.getInNode().getId();
-        GostDto gostResult = pause ? GostUtil.PauseService(entryId, serviceName) : GostUtil.ResumeService(entryId, serviceName);
-        if (!isGostOperationSuccess(gostResult)) {
-            if (!pause && nodeInfo.getOutNode() == null && targetHealthLoad(forward) > 0) {
-                updateForwardStatusToError(forward);
-            }
-            return R.err(operation + "服务失败：" + gostResult.getMsg());
+        Integer limiter = userTunnel == null ? null : userTunnel.getSpeedId();
+        String limiterName = Objects.toString(limiter, "");
+        GostDto entry = pause ? GostUtil.PauseService(entryId, serviceName) : GostUtil.ResumeService(entryId, serviceName, limiter, tunnel.getId());
+        if (!pause && entry != null && Objects.equals(entry.getCode(), 422)) {
+            // The entry rejected before opening a listener. Preserve the last committed pause.
+            intents.finish(forward,tunnel,userTunnel,token,()->update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>()
+                    .eq("id",id).eq("status",-3).set("status",0)));
+            return R.err("节点未确认授权限速：" + entry.getMsg());
         }
-        if (nodeInfo.getOutNode() != null) {
+        boolean rebuild = !pause && confirmedMissing(entry);
+        if (!rebuild && !isGostOperationSuccess(entry)) return R.err(operation + "入口节点 "+entryId+" 失败：" + entry.getMsg()+upgradeHint(entryId,pause));
+        if (!pause && !rebuild && !(entry.getData() instanceof Map<?, ?> ack && limiterName.equals(ack.get("limiter")))) {
+            // Older nodes resume the stored config without acknowledging the requested limiter.
+            GostDto configured = GostUtil.UpdateService(entryId, serviceName, forward.getInPort(),
+                    limiter, forward.getRemoteAddr(), tunnel.getType(),
+                    tunnel, forward.getStrategy(), tunnel.getType() == 2 ? null : forward.getInterfaceName(), forward.getTargetHealthConfig());
+            if (!isGostOperationSuccess(configured)) {
+                GostUtil.PauseService(entryId, serviceName);
+                return R.err("入口节点未确认授权限速，恢复操作等待清理");
+            }
+        }
+        if (!rebuild && nodeInfo.getOutNode() != null) {
             Long exitId = nodeInfo.getOutNode().getId();
-            GostDto remoteResult = pause ? GostUtil.PauseRemoteService(exitId, serviceName)
-                    : GostUtil.ResumeRemoteService(exitId, serviceName);
-            if (!isGostOperationSuccess(remoteResult)) {
-                if (!pause && targetHealthLoad(forward) > 0) updateForwardStatusToError(forward);
-                return R.err(operation + "远端服务失败：" + remoteResult.getMsg());
-            }
+            GostDto exit = pause ? GostUtil.PauseRemoteService(exitId, serviceName) : GostUtil.ResumeRemoteService(exitId, serviceName);
+            rebuild = !pause && confirmedMissing(exit);
+            if (!rebuild && !isGostOperationSuccess(exit)) return R.err(operation + "出口节点 "+exitId+" 失败：" + exit.getMsg()+upgradeHint(exitId,pause));
+        }
+        if (rebuild) {
+            R restored = updateGostServicesWithTunnelChange(forward, forward, tunnel,
+                    userTunnel == null ? null : userTunnel.getSpeedId(), nodeInfo, userTunnel);
+            if (restored.getCode() != 0) return restored;
         }
 
-        // 9. 更新转发状态
-        forward.setStatus(targetStatus);
-        forward.setUpdatedTime(System.currentTimeMillis());
-        boolean result = this.updateById(forward);
-
+        boolean result = pause ? update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>().eq("id",id).eq("status",forward.getStatus()).set("status",0)) :
+            intents.finish(forward,tunnel,userTunnel,token,()->update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>().eq("id",id).eq("status",-3).set("status",1).set("updated_time",System.currentTimeMillis())));
         return result ? R.ok("服务已" + operation) : R.err("更新状态失败");
+        } finally {intents.release(id);}
     }
 
     @Override
@@ -688,8 +651,12 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         }
         long nodeLoad = requested;
         long userLoad = requested;
+        // An interrupted deployment can reserve either endpoint. Count the larger load when both target the same node.
+        Map<Long,Long> reservedLoads = new HashMap<>();
         for (Forward reserved : baseMapper.selectReservedTargetHealthForNode(nodeId, excludedId)) {
-            long load = targetHealthLoad(reserved);
+            long previousLoad = reservedLoads.getOrDefault(reserved.getId(), 0L);
+            long load = Math.max(0, targetHealthLoad(reserved) - previousLoad);
+            reservedLoads.put(reserved.getId(), previousLoad + load);
             nodeLoad += load;
             if (Objects.equals(reserved.getUserId(), forward.getUserId())) userLoad += load;
         }
@@ -1084,7 +1051,12 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
      */
     private UserPermissionResult checkUserPermissions(UserInfo currentUser, Tunnel tunnel, Long excludeForwardId) {
         if (currentUser.getRoleId() == ADMIN_ROLE_ID) {
-            return UserPermissionResult.success(null, null);
+            UserTunnel grant=getUserTunnel(currentUser.getUserId(),tunnel.getId().intValue());
+            if(grant==null)return UserPermissionResult.success(null,null);
+            User owner=userService.getById(currentUser.getUserId());
+            R count=checkForwardQuota(currentUser.getUserId(),tunnel.getId().intValue(),grant,owner,excludeForwardId);
+            if(count.getCode()!=0)return UserPermissionResult.error(count.getMsg());
+            return UserPermissionResult.success(grant.getSpeedId(),grant);
         }
 
         // 获取用户信息
@@ -1157,12 +1129,13 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
      */
     private R checkUserFlowLimits(Integer userId, Tunnel tunnel) {
         User userInfo = userService.getById(userId);
+        if (userInfo == null || !Objects.equals(userInfo.getStatus(), 1)) return R.err("账号已停用");
         if (userInfo.getExpTime() != null && userInfo.getExpTime() <= System.currentTimeMillis()) {
             return R.err("当前账号已到期");
         }
 
         UserTunnel userTunnel = getUserTunnel(userId, tunnel.getId().intValue());
-        if (userTunnel == null) {
+        if (userTunnel == null || !Objects.equals(userTunnel.getStatus(), 1)) {
             return R.err("你没有该隧道权限");
         }
 
@@ -1294,7 +1267,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         boolean inPortChanged = forwardUpdateDto.getInPort() != null &&
                 !Objects.equals(forwardUpdateDto.getInPort(), existForward.getInPort());
 
-        if (tunnelChanged || inPortChanged) {
+        if (tunnelChanged || inPortChanged || Objects.equals(existForward.getStatus(), FORWARD_STATUS_ERROR)) {
             // 隧道变化或入口端口变化时需要重新分配
             Integer specifiedInPort = forwardUpdateDto.getInPort();
             // 如果没有指定新端口但隧道未变化，保持原端口
@@ -1304,7 +1277,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
 
             PortAllocation portAllocation = allocatePorts(tunnel, specifiedInPort, forwardUpdateDto.getId(), forwardUpdateDto.getRemoteAddr());
             if (portAllocation.isHasError()) {
-                throw new RuntimeException(portAllocation.getErrorMessage());
+                throw new com.admin.common.exception.ForwardValidationException(portAllocation.getErrorMessage());
             }
             forward.setInPort(portAllocation.getInPort());
             forward.setOutPort(portAllocation.getOutPort());
@@ -1318,7 +1291,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         // must be checked before touching the running services or database.
         if (selfForwardPorts(tunnel, tunnel.getInNodeId(), forward.getRemoteAddr()).contains(forward.getInPort())
                 || (forward.getOutPort() != null && selfForwardPorts(tunnel, tunnel.getOutNodeId(), forward.getRemoteAddr()).contains(forward.getOutPort()))) {
-            throw new RuntimeException("转发目标与本机监听端口相同，会导致循环转发，请更换端口或目标地址");
+            throw new com.admin.common.exception.ForwardValidationException("转发目标与本机监听端口相同，会导致循环转发，请更换端口或目标地址");
         }
 
         forward.setUpdatedTime(System.currentTimeMillis());
@@ -1437,13 +1410,13 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         // 获取原隧道的节点信息
         NodeInfo oldNodeInfo = getRequiredNodes(oldTunnel);
         boolean requireProbeCleanup = mayBeRunningHealthChecks(forward);
-        if (requireProbeCleanup && oldNodeInfo.isHasError()) return R.err(oldNodeInfo.getErrorMessage());
+        if (oldNodeInfo.isHasError()) return R.err(oldNodeInfo.getErrorMessage());
 
         // 删除主服务（使用原隧道的入口节点）
         if (!oldNodeInfo.isHasError() && oldNodeInfo.getInNode() != null) {
             GostDto serviceResult = GostUtil.DeleteService(oldNodeInfo.getInNode().getId(), serviceName);
             if (!isGostOperationSuccess(serviceResult)) {
-                if (requireProbeCleanup && oldTunnel.getType() == TUNNEL_TYPE_PORT_FORWARD) {
+                if (!confirmedMissing(serviceResult)) {
                     return R.err("原探测节点上的服务未能删除：" + serviceResult.getMsg());
                 }
                 log.info("删除主服务失败: {}", serviceResult.getMsg());
@@ -1472,7 +1445,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             if (outNode != null) {
                 GostDto remoteResult = GostUtil.DeleteRemoteService(outNode.getId(), serviceName);
                 if (!isGostOperationSuccess(remoteResult)) {
-                    if (requireProbeCleanup) return R.err("原探测节点上的服务未能删除：" + remoteResult.getMsg());
+                    if (!confirmedMissing(remoteResult)) return R.err("原出口服务未能删除：" + remoteResult.getMsg());
                     log.info("删除远程服务失败: {}", remoteResult.getMsg());
                 }
             }
@@ -1484,33 +1457,6 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
     /**
      * 删除Gost服务
      */
-    private R deleteGostServices(Forward forward, Tunnel tunnel, NodeInfo nodeInfo, UserTunnel userTunnel) {
-        String serviceName = buildServiceName(forward.getId(), forward.getUserId(), userTunnel);
-
-        // 删除主服务
-        GostDto serviceResult = GostUtil.DeleteService(nodeInfo.getInNode().getId(), serviceName);
-        if (!isGostOperationSuccess(serviceResult)) {
-            return R.err(serviceResult.getMsg());
-        }
-
-        // 隧道转发需要删除链和远程服务
-        if (tunnel.getType() == TUNNEL_TYPE_TUNNEL_FORWARD) {
-            GostDto chainResult = GostUtil.DeleteChains(nodeInfo.getInNode().getId(), serviceName);
-            if (!isGostOperationSuccess(chainResult)) {
-                return R.err(chainResult.getMsg());
-            }
-
-            if (nodeInfo.getOutNode() != null) {
-                GostDto remoteResult = GostUtil.DeleteRemoteService(nodeInfo.getOutNode().getId(), serviceName);
-                if (!isGostOperationSuccess(remoteResult)) {
-                    return R.err(remoteResult.getMsg());
-                }
-            }
-        }
-
-        return R.ok();
-    }
-
     /**
      * 创建链服务
      */
@@ -1551,7 +1497,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             remoteAddr = "[" + outIp + "]:" + outPort;
         }
         GostDto createResult = GostUtil.UpdateChains(inNode.getId(), serviceName, remoteAddr, protocol, interfaceName);
-        if (createResult.getMsg().contains(GOST_NOT_FOUND_MSG)) {
+        if ((confirmedMissing(createResult) || Objects.toString(createResult.getMsg(),"").contains(GOST_NOT_FOUND_MSG))) {
             createResult = GostUtil.AddChains(inNode.getId(), serviceName, remoteAddr, protocol, interfaceName);
         }
         return isGostOperationSuccess(createResult) ? R.ok() : R.err(createResult.getMsg());
@@ -1564,7 +1510,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         // 创建新远程服务
         GostDto createResult = GostUtil.UpdateRemoteService(outNode.getId(), serviceName, forward.getOutPort(), forward.getRemoteAddr(),
                 protocol, forward.getStrategy(), interfaceName, forward.getTargetHealthConfig());
-        if (createResult.getMsg().contains(GOST_NOT_FOUND_MSG)) {
+        if ((confirmedMissing(createResult) || Objects.toString(createResult.getMsg(),"").contains(GOST_NOT_FOUND_MSG))) {
             createResult = GostUtil.AddRemoteService(outNode.getId(), serviceName, forward.getOutPort(), forward.getRemoteAddr(),
                     protocol, forward.getStrategy(), interfaceName, forward.getTargetHealthConfig());
         }
@@ -1578,7 +1524,8 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
         GostDto result = GostUtil.UpdateService(inNode.getId(), serviceName, forward.getInPort(), limiter, forward.getRemoteAddr(),
                 tunnelType, tunnel, strategy, interfaceName, forward.getTargetHealthConfig());
 
-        if (result.getMsg().contains(GOST_NOT_FOUND_MSG)) {
+        if (Objects.equals(result.getCode(),422)) return R.err(422,result.getMsg());
+        if ((confirmedMissing(result) || Objects.toString(result.getMsg(),"").contains(GOST_NOT_FOUND_MSG))) {
             result = GostUtil.AddService(inNode.getId(), serviceName, forward.getInPort(), limiter, forward.getRemoteAddr(),
                     tunnelType, tunnel, strategy, interfaceName, forward.getTargetHealthConfig());
         }
@@ -1590,8 +1537,8 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
      * 更新转发状态为错误
      */
     private void updateForwardStatusToError(Forward forward) {
-        forward.setStatus(FORWARD_STATUS_ERROR);
-        this.updateById(forward);
+        update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Forward>().eq("id", forward.getId())
+                .in("status", 0,1,-1).set("status", FORWARD_STATUS_ERROR));
     }
 
     /**
@@ -1613,8 +1560,34 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
     /**
      * 检查Gost操作是否成功
      */
+    private String upgradeHint(long node,boolean pause){
+        return !pause && !WebSocketServer.supportsProbe(node,"pauseReceipts")?"，旧节点未能逐项确认，请升级后重试":"";
+    }
+    private void addEndpoints(java.util.Set<Long> nodes,Tunnel tunnel){
+        if(tunnel==null)return;
+        nodes.add(tunnel.getInNodeId());
+        if(Objects.equals(tunnel.getType(),TUNNEL_TYPE_TUNNEL_FORWARD))nodes.add(tunnel.getOutNodeId());
+    }
+    private String preflight(Tunnel oldTunnel,Tunnel destination,boolean edit){
+        var nodes=new java.util.LinkedHashSet<Long>();
+        var deploying=new java.util.LinkedHashSet<Long>();
+        addEndpoints(nodes,oldTunnel);
+        addEndpoints(deploying,destination);
+        nodes.addAll(deploying);
+        for(long node:nodes){
+            if(!WebSocketServer.online(node))return "节点 "+node+" 离线，请重连后重试";
+            if(deploying.contains(node) && intents.blocksDeployment(node))return "节点 "+node+" 有待清理资源，请等待确认；旧节点长期未确认时请升级该节点";
+            if(edit && !WebSocketServer.supportsProbe(node,"pauseReceipts"))return "请先升级节点 "+node+"，以支持逐项确认和取消后的恢复";
+        }
+        return null;
+    }
+
+    private boolean confirmedMissing(GostDto response){
+        return response!=null && Objects.equals(response.getCode(),404);
+    }
+
     private boolean isGostOperationSuccess(GostDto gostResult) {
-        return Objects.equals(gostResult.getMsg(), GOST_SUCCESS_MSG);
+        return gostResult != null && Objects.equals(gostResult.getCode(), 0) && Objects.equals(gostResult.getMsg(), GOST_SUCCESS_MSG);
     }
 
 

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Button } from "@heroui/button";
 import { Card, CardBody, CardHeader } from "@heroui/card";
@@ -101,34 +101,18 @@ const CONFIG_ITEMS: ConfigItem[] = [
   }
 ];
 
-// 初始化时从缓存读取配置，避免闪烁
-const getInitialConfigs = (): Record<string, string> => {
-  if (typeof window === 'undefined') return {};
-  
-  const configKeys = ['app_name', 'captcha_enabled', 'captcha_type', 'ip'];
-  const initialConfigs: Record<string, string> = {};
-  
-  try {
-    configKeys.forEach(key => {
-      const cachedValue = localStorage.getItem('vite_config_' + key);
-      if (cachedValue) {
-        initialConfigs[key] = cachedValue;
-      }
-    });
-  } catch (error) {
-  }
-  
-  return initialConfigs;
-};
-
 export default function ConfigPage() {
   const navigate = useNavigate();
-  const initialConfigs = getInitialConfigs();
+  const initialConfigs: Record<string,string> = {};
+  const generation = useRef(0);
+  const [failed, setFailed] = useState(false);
   const [configs, setConfigs] = useState<Record<string, string>>(initialConfigs);
-  const [loading, setLoading] = useState(Object.keys(initialConfigs).length === 0); // 如果有缓存数据，不显示loading
+  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [hasChanges, setHasChanges] = useState(false);
   const [originalConfigs, setOriginalConfigs] = useState<Record<string, string>>(initialConfigs);
+
+  const hasChanges = [...new Set([...Object.keys(configs),...Object.keys(originalConfigs)])]
+    .some(key => configs[key] !== originalConfigs[key]);
 
   // 权限检查
   useEffect(() => {
@@ -140,46 +124,28 @@ export default function ConfigPage() {
   }, [navigate]);
 
   // 加载配置数据（优先从缓存）
-  const loadConfigs = async (currentConfigs?: Record<string, string>) => {
-    const configsToCompare = currentConfigs || configs;
-    const hasInitialData = Object.keys(configsToCompare).length > 0;
-    
-    // 如果已有缓存数据，不显示loading，静默更新
-    if (!hasInitialData) {
-      setLoading(true);
-    }
-    
+  const loadConfigs = async () => {
+    const current = ++generation.current;
+    setLoading(true);
+    setFailed(false);
     try {
-      const configData = await getCachedConfigs();
-      
-      // 只有在数据有变化时才更新
-      const hasDataChanged = JSON.stringify(configData) !== JSON.stringify(configsToCompare);
-      if (hasDataChanged) {
-        setConfigs(configData);
-        setOriginalConfigs({ ...configData });
-        setHasChanges(false);
-      } else {
-      }
-    } catch (error) {
-      // 只有在没有缓存数据时才显示错误
-      if (!hasInitialData) {
-        toast.error('加载配置出错，请重试');
-      }
+      const data = await getCachedConfigs();
+      if (current !== generation.current) return;
+      setConfigs(data);
+      setOriginalConfigs({...data});
+
+    } catch {
+      if (current === generation.current) setFailed(true);
     } finally {
-      setLoading(false);
+      if (current === generation.current) setLoading(false);
     }
   };
-
   useEffect(() => {
-    // 延迟加载，避免阻塞初始渲染
-    const timer = setTimeout(() => {
-      loadConfigs(initialConfigs);
-    }, 100);
+    for (const key of ['captcha_enabled','captcha_type','ip']) localStorage.removeItem('vite_config_'+key);
+    void loadConfigs();
+    return () => {generation.current++;};
+  }, []);
 
-    return () => clearTimeout(timer);
-  }, []); // 只在组件挂载时执行一次
-
-  // 处理配置项变更
   const handleConfigChange = (key: string, value: string) => {
     let newConfigs = { ...configs, [key]: value };
     
@@ -192,17 +158,14 @@ export default function ConfigPage() {
     
     setConfigs(newConfigs);
     
-    // 检查是否有变更
-    const hasChangesNow = Object.keys(newConfigs).some(
-      k => newConfigs[k] !== originalConfigs[k]
-    ) || Object.keys(originalConfigs).some(
-      k => originalConfigs[k] !== newConfigs[k]
-    );
-    setHasChanges(hasChangesNow);
+
   };
 
   // 保存配置
+  const saveInFlight = useRef(false);
   const handleSave = async () => {
+    if (saveInFlight.current || !hasChanges) return;
+    saveInFlight.current = true;
     setSaving(true);
     try {
       const response = await updateConfigs(configs);
@@ -218,8 +181,7 @@ export default function ConfigPage() {
         );
         
         setOriginalConfigs({ ...configs });
-        setHasChanges(false);
-        
+
         // 如果应用名称发生变化，立即更新网站配置
         if (changedKeys.includes('app_name')) {
           await updateSiteConfig();
@@ -235,6 +197,7 @@ export default function ConfigPage() {
     } catch (error) {
       toast.error('保存配置出错，请重试');
     } finally {
+      saveInFlight.current = false;
       setSaving(false);
     }
   };
@@ -323,6 +286,7 @@ export default function ConfigPage() {
     }
   };
 
+  if (failed) return <div role="alert">管理配置加载失败。<Button onPress={() => void loadConfigs()}>重试</Button></div>;
   if (loading) {
     return (
       
@@ -361,9 +325,9 @@ export default function ConfigPage() {
                 <Button
                   color="primary"
                   startContent={<SaveIcon className="w-4 h-4" />}
-                  onClick={handleSave}
+                  onPress={handleSave}
                   isLoading={saving}
-                  disabled={!hasChanges}
+                  isDisabled={saving || !hasChanges}
                 >
                   {saving ? '保存中...' : '保存配置'}
                 </Button>

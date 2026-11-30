@@ -4,10 +4,8 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
-	"github.com/go-gost/x/config"
 	"github.com/go-gost/x/config/loader"
 	"github.com/go-gost/x/config/parsing/parser"
-	"github.com/go-gost/x/registry"
 )
 
 // swagger:parameters reloadConfigRequest
@@ -30,20 +28,13 @@ func reloadConfig(ctx *gin.Context) {
 	//     Responses:
 	//       200: reloadConfigResponse
 
-	cfg, err := parser.Parse()
+	_, services, err := loader.Reload(parser.Parse)
 	if err != nil {
 		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, err.Error()))
 		return
 	}
 
-	config.Set(cfg)
-
-	if err := loader.Load(cfg); err != nil {
-		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, err.Error()))
-		return
-	}
-
-	for _, svc := range registry.ServiceRegistry().GetAll() {
+	for _, svc := range services {
 		svc := svc
 		go func() {
 			svc.Serve()

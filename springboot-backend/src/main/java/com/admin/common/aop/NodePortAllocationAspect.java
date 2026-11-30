@@ -22,9 +22,14 @@ public class NodePortAllocationAspect {
 
     // Runs outside Spring's transaction interceptor, so a waiting allocator
     // cannot read ports until the preceding transaction has actually committed.
-    @Around("@annotation(com.admin.common.annotation.SerializeNodePorts)")
-    public Object serialize(ProceedingJoinPoint operation) throws Throwable {
-        mutationLock.lock();
+    @Around(value = "@annotation(options)", argNames = "operation,options")
+    public Object serialize(ProceedingJoinPoint operation, com.admin.common.annotation.SerializeNodePorts options) throws Throwable {
+        if (options.boundedWait()) {
+            if (!mutationLock.tryLock(2, java.util.concurrent.TimeUnit.SECONDS))
+                return com.admin.common.lang.R.err(409, "配置操作繁忙，本次请求尚未执行，请重试");
+        } else {
+            mutationLock.lock();
+        }
         try {
             // Probe persistence uses the chain service's monitor. Keep that
             // monitor until commit too, so it cannot overwrite a deployment

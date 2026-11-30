@@ -12,7 +12,8 @@
             f.in_port AS inPort,
             f.out_port AS outPort,
             f.remote_addr AS remoteAddr,
-            f.status,
+            f.status, op.operation_type AS operationType, op.remaining AS remaining,
+
             f.created_time AS createdTime,
             f.updated_time AS updatedTime,
             COALESCE(u.`user`, f.user_name) AS userName,
@@ -31,6 +32,7 @@
             t.protocol
         FROM 
             forward f
+        LEFT JOIN forward_operation op ON op.forward_id = f.id
         LEFT JOIN `user` u ON u.id = f.user_id
         LEFT JOIN 
             tunnel t ON f.tunnel_id = t.id
@@ -48,7 +50,8 @@
             f.in_port AS inPort,
             f.out_port AS outPort,
             f.remote_addr AS remoteAddr,
-            f.status,
+            f.status, op.operation_type AS operationType, op.remaining AS remaining,
+
             f.created_time AS createdTime,
             f.updated_time AS updatedTime,
             COALESCE(u.`user`, f.user_name) AS userName,
@@ -67,6 +70,7 @@
             t.protocol
         FROM 
             forward f
+        LEFT JOIN forward_operation op ON op.forward_id = f.id
         LEFT JOIN `user` u ON u.id = f.user_id
         LEFT JOIN 
             tunnel t ON f.tunnel_id = t.id
@@ -77,12 +81,18 @@
     </select>
 
     <select id="selectReservedTargetHealthForNode" resultType="com.admin.entity.Forward">
-        SELECT f.user_id AS userId, f.remote_addr AS remoteAddr, f.target_health_config AS targetHealthConfig
+        SELECT f.id AS id, f.user_id AS userId, f.remote_addr AS remoteAddr, f.target_health_config AS targetHealthConfig
         FROM forward f
         INNER JOIN tunnel t ON t.id = f.tunnel_id
-        WHERE f.status IN (1, -1)
+        WHERE f.status IN (1, -1, -2, -3)
           AND f.target_health_config IS NOT NULL AND f.target_health_config != ''
           AND ((t.type = 1 AND t.in_node_id = #{nodeId}) OR (t.type = 2 AND t.out_node_id = #{nodeId}))
+        <if test="excludeId != null">AND f.id != #{excludeId}</if>
+        UNION ALL
+        SELECT f.id AS id, f.user_id AS userId, op.new_targets AS remoteAddr, op.new_health AS targetHealthConfig
+        FROM forward_operation op INNER JOIN forward f ON f.id = op.forward_id
+        WHERE f.status IN (-2, -3) AND COALESCE(op.new_exit, op.new_entry) = #{nodeId}
+          AND op.new_health IS NOT NULL AND op.new_health != ''
         <if test="excludeId != null">AND f.id != #{excludeId}</if>
     </select>
 </mapper>

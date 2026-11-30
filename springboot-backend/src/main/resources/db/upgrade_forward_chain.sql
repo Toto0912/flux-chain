@@ -105,3 +105,59 @@ DEALLOCATE PREPARE forward_echo_port_stmt;
 -- FluxChain：仅替换旧项目默认名称，保留自定义的网站名称。
 UPDATE `vite_config` SET `value` = 'FluxChain'
 WHERE `name` = 'app_name' AND BINARY `value` IN ('flux', 'flux-panel');
+
+CREATE TABLE IF NOT EXISTS forward_operation (
+  forward_id bigint NOT NULL PRIMARY KEY,
+  token char(36) NOT NULL,
+  target_tunnel int NOT NULL,
+  old_entry bigint NOT NULL, old_exit bigint NULL, old_name varchar(120) NOT NULL,
+  new_entry bigint NOT NULL, new_exit bigint NULL, new_name varchar(120) NOT NULL,
+  remaining int NOT NULL DEFAULT -1,
+  operation_type varchar(16) NOT NULL DEFAULT 'deploy',
+  new_targets longtext, new_health longtext
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Earlier intents cannot distinguish a removal from an interrupted deployment.
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward_operation' AND column_name='operation_type'),
+ 'SELECT 1','ALTER TABLE forward_operation ADD COLUMN operation_type VARCHAR(16) NOT NULL DEFAULT ''deploy''');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+-- Existing 1.1.7 development installations may already have the intent table.
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward_operation' AND column_name='remaining'),
+ 'SELECT 1','ALTER TABLE forward_operation ADD COLUMN remaining INT NOT NULL DEFAULT -1');
+PREPARE stmt FROM @ddl;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='forward_operation' AND column_name IN ('new_targets','new_health') AND data_type='text'),
+ 'ALTER TABLE forward_operation MODIFY new_targets LONGTEXT, MODIFY new_health LONGTEXT','SELECT 1');
+PREPARE stmt FROM @ddl;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='user' AND column_name='subscription_hash'), 'SELECT 1','ALTER TABLE `user` ADD subscription_hash varchar(64) NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='user' AND column_name='settled_period'), 'SELECT 1','ALTER TABLE `user` ADD settled_period int NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='user_tunnel' AND column_name='settled_period'), 'SELECT 1','ALTER TABLE `user_tunnel` ADD settled_period int NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+-- Show conflicting owners before the unique-index operation. MySQL stops the migration if manual reconciliation is necessary.
+SELECT GROUP_CONCAT(id ORDER BY id) AS conflicting_account_ids FROM `user` GROUP BY `user` HAVING COUNT(*) > 1;
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='user' AND index_name='ux_user_login' AND non_unique=0),'SELECT 1','ALTER TABLE `user` ADD UNIQUE INDEX ux_user_login (`user`)');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+CREATE TABLE IF NOT EXISTS tunnel_sync (
+ tunnel_id BIGINT NOT NULL, forward_id BIGINT NOT NULL, generation CHAR(36) NOT NULL, last_attempt BIGINT NOT NULL DEFAULT 0,
+ PRIMARY KEY(tunnel_id,forward_id)
+) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS chain_cleanup (
+ chain_id BIGINT NOT NULL PRIMARY KEY, kind VARCHAR(16) NOT NULL, resources LONGTEXT NOT NULL,
+ previous_config LONGTEXT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS limiter_cleanup (
+ node_id BIGINT NOT NULL, limiter_id BIGINT NOT NULL, version CHAR(36) NOT NULL,
+ PRIMARY KEY(node_id,limiter_id)
+) ENGINE=InnoDB;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='tunnel_sync' AND column_name='last_attempt'),'SELECT 1','ALTER TABLE tunnel_sync ADD last_attempt BIGINT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;

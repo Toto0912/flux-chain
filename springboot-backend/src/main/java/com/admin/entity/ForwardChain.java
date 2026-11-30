@@ -13,6 +13,8 @@ public class ForwardChain extends BaseEntity {
     private Long userId;
     @TableField(exist = false)
     private String userName;
+    @TableField(exist = false) private String pendingOperation;
+    @TableField(exist = false) private String pendingResources;
     private String name;
     private Long inNodeId;
     private Integer inPort;
@@ -29,7 +31,9 @@ public class ForwardChain extends BaseEntity {
     private Integer switchThresholdMs;
     private Integer selectedPathIndex;
     private Long lastProbeTime;
+    @com.baomidou.mybatisplus.annotation.TableField(updateStrategy = com.baomidou.mybatisplus.annotation.FieldStrategy.NEVER)
     private Long inFlow;
+    @com.baomidou.mybatisplus.annotation.TableField(updateStrategy = com.baomidou.mybatisplus.annotation.FieldStrategy.NEVER)
     private Long outFlow;
     @TableField(exist = false)
     private ForwardChainProbeStatus manualProbe;

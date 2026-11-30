@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/go-gost/x/service"
 	"os"
 )
 
@@ -40,5 +41,8 @@ func LoadConfig(configPath string) (*Config, error) {
 		return nil, fmt.Errorf("服务器地址不能为空")
 	}
 
+	if err := service.ValidateProtocolFlags(config.Http, config.Tls, config.Socks); err != nil {
+		return nil, err
+	}
 	return &config, nil
 }

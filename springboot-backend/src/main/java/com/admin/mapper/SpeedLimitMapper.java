@@ -12,5 +12,9 @@ import com.baomidou.mybatisplus.core.mapper.BaseMapper;
  * @since 2025-06-04
  */
 public interface SpeedLimitMapper extends BaseMapper<SpeedLimit> {
+    default SpeedLimit forTunnel(Integer id, long tunnelId) {
+        SpeedLimit limit = selectById(id);
+        return limit != null && java.util.Objects.equals(limit.getTunnelId(), tunnelId) ? limit : null;
+    }
 
 }

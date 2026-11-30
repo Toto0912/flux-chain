@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/go-gost/core/logger"
@@ -42,6 +43,7 @@ func (s *server) Tunnel(srv pb.GostTunel_TunnelServer) error {
 }
 
 type conn struct {
+	closeOnce  sync.Once
 	s          pb.GostTunel_TunnelServer
 	rb         []byte
 	localAddr  net.Addr
@@ -94,11 +96,7 @@ func (c *conn) Write(b []byte) (n int, err error) {
 }
 
 func (c *conn) Close() error {
-	select {
-	case <-c.closed:
-	default:
-		close(c.closed)
-	}
+	c.closeOnce.Do(func() { close(c.closed) })
 
 	return nil
 }

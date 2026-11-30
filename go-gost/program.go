@@ -66,7 +66,7 @@ func (p *program) Start() error {
 		return err
 	}
 
-	if err := p.run(cfg); err != nil {
+	if err := p.run(cfg, registry.ServiceRegistry().GetAll()); err != nil {
 		return err
 	}
 
@@ -86,8 +86,8 @@ func (p *program) Start() error {
 	return nil
 }
 
-func (p *program) run(cfg *config.Config) error {
-	for _, svc := range registry.ServiceRegistry().GetAll() {
+func (p *program) run(cfg *config.Config, services map[string]service.Service) error {
+	for _, svc := range services {
 		svc := svc
 		go func() {
 			svc.Serve()
@@ -220,21 +220,11 @@ func (p *program) reload(ctx context.Context) {
 }
 
 func (p *program) reloadConfig() error {
-	cfg, err := parser.Parse()
+	cfg, services, err := loader.Reload(parser.Parse)
 	if err != nil {
 		return err
 	}
-	config.Set(cfg)
-
-	if err := loader.Load(cfg); err != nil {
-		return err
-	}
-
-	if err := p.run(cfg); err != nil {
-		return err
-	}
-
-	return nil
+	return p.run(cfg, services)
 }
 
 func buildApiService(cfg *config.APIConfig) (service.Service, error) {

@@ -43,7 +43,13 @@ public class User extends BaseEntity {
 
     private String user;
 
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.WRITE_ONLY)
+    @lombok.ToString.Exclude
     private String pwd;
+
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @lombok.ToString.Exclude
+    private String subscriptionHash;
 
     private Integer roleId;
 

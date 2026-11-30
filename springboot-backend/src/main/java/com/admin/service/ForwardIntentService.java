@@ -1,0 +1,263 @@
+package com.admin.service;
+
+import com.admin.entity.Forward;
+import com.admin.entity.Tunnel;
+import com.admin.entity.UserTunnel;
+import java.util.List;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import com.admin.mapper.ForwardMapper;
+import com.admin.common.exception.ForwardValidationException;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+/** Persist the endpoints before RPC so a failed deployment can be quiesced after restart. */
+@Service
+public class ForwardIntentService {
+    private final JdbcTemplate db;
+    @javax.annotation.Resource private ForwardMapper forwards;
+    // The deployment contract is one panel process. A persisted token fences commits after restart.
+    private final Set<Long> active=ConcurrentHashMap.newKeySet();
+    public ForwardIntentService(JdbcTemplate db){this.db=db;}
+    public boolean claim(long id){return active.add(id);}
+    public void release(long id){active.remove(id);}
+    public record End(long entry,Long exit,String name) {}
+    public record Operation(String token, End previous, End candidate, int remaining, String type) {}
+    public record ResourceKey(long node,String name,boolean chain) {}
+    public record CleanupResource(int bit, ResourceKey key) {}
+    public List<CleanupResource> resources(Operation op) {
+        var keys = new LinkedHashMap<ResourceKey,Integer>();
+        int shift = 0;
+        for (End end : List.of(op.previous(),op.candidate())) {
+            keys.putIfAbsent(new ResourceKey(end.entry(),end.name()+"_tcp",false),1 << shift);
+            keys.putIfAbsent(new ResourceKey(end.entry(),end.name()+"_udp",false),2 << shift);
+            if (end.exit()!=null) {
+                keys.putIfAbsent(new ResourceKey(end.entry(),end.name()+"_chains",true),4 << shift);
+                keys.putIfAbsent(new ResourceKey(end.exit(),end.name()+"_tls",false),8 << shift);
+            }
+            shift += 4;
+        }
+        return keys.entrySet().stream().map(e->new CleanupResource(e.getValue(),e.getKey())).toList();
+    }
+
+    public List<Long> offlineRemaining(long id) {
+        Operation op = operation(id);
+        if (op == null) return List.of();
+        return resources(op).stream().filter(r -> (r.bit() & op.remaining()) != 0).map(r -> r.key().node()).distinct()
+                .filter(n -> !com.admin.common.utils.WebSocketServer.online(n)).toList();
+    }
+
+    public List<java.util.Map<String,Object>> detachedAfter(long after) {
+        return db.queryForList("SELECT op.forward_id AS id, op.old_entry,op.old_exit,op.old_name,op.new_entry,op.new_exit,op.new_name,op.remaining "+
+            "FROM forward_operation op LEFT JOIN forward f ON f.id=op.forward_id WHERE f.id IS NULL AND op.forward_id>? ORDER BY op.forward_id LIMIT 100",after);
+    }
+    public boolean ownerExists(long owner){
+        return db.queryForObject("SELECT EXISTS(SELECT 1 FROM user WHERE id=?)",Integer.class,owner)!=0;
+    }
+
+    private static final String REMAINING_NODE =
+        "((old_entry=? AND (remaining & 7)<>0) OR (old_exit=? AND (remaining & 8)<>0) "+
+        "OR (new_entry=? AND (remaining & 112)<>0) OR (new_exit=? AND (remaining & 128)<>0))";
+
+    public Long pendingForNode(long node){
+        var rows=db.queryForList("SELECT op.forward_id FROM forward_operation op LEFT JOIN forward f ON f.id=op.forward_id "+
+            "WHERE (f.id IS NOT NULL AND ? IN (old_entry,old_exit,new_entry,new_exit)) OR (f.id IS NULL AND "+REMAINING_NODE+") "+
+            "ORDER BY op.forward_id LIMIT 1",Long.class,node,node,node,node,node);
+        return rows.isEmpty()?null:rows.get(0);
+    }
+    public boolean blocksDeployment(long node) {
+        return db.queryForObject("SELECT EXISTS(SELECT 1 FROM forward_operation op LEFT JOIN forward f ON f.id=op.forward_id "+
+            "WHERE f.id IS NULL AND "+REMAINING_NODE+")",Integer.class,node,node,node,node)!=0;
+    }
+    // Old installations could leave an operation without its rule. Their default
+    // mask includes unused bits for a direct tunnel or identical endpoints.
+    public void normalizeDetached(long id,Operation op){
+        int valid=0;
+        for(CleanupResource resource:resources(op))valid|=resource.bit();
+        if ((op.remaining() & ~valid)!=0) {
+            db.update("UPDATE forward_operation SET remaining=remaining & ? WHERE forward_id=? AND token=? "+
+                "AND NOT EXISTS (SELECT 1 FROM forward WHERE id=?)",valid,id,op.token(),id);
+        }
+    }
+    public void confirmed(long id,String token,int bit){
+        db.update("UPDATE forward_operation SET remaining=remaining & (255 ^ ?) WHERE forward_id=? AND token=?",bit,id,token);
+    }
+    @Transactional
+    public boolean confirmRetired(long id,long node){
+        if(!claim(id))return false;
+        releaseAfterCompletion(id);
+        if(!db.queryForList("SELECT id FROM forward WHERE id=? FOR UPDATE",id).isEmpty())return false;
+        if(currentToken(id)==null)return false;
+        Operation op=operation(id);
+        normalizeDetached(id,op);
+        int bits=0;
+        for(CleanupResource r:resources(op))if(r.key().node()==node)bits |=r.bit();
+        if((bits & op.remaining())==0)return false;
+        confirmed(id,op.token(),bits);
+        forgetDetached(id,op.token());
+        return true;
+    }
+    public void forgetDetached(long id,String token){
+        db.update("DELETE FROM forward_operation WHERE forward_id=? AND token=? AND remaining=0 AND NOT EXISTS (SELECT 1 FROM forward WHERE id=?)",id,token,id);
+    }
+    private boolean lockRule(Forward rule){
+        return !db.queryForList("SELECT id FROM forward WHERE id=? AND user_id=? FOR UPDATE",rule.getId(),rule.getUserId()).isEmpty();
+    }
+    @Transactional
+    public void detachForOwnerDeletion(Forward rule){
+        if(!claim(rule.getId()))throw new ForwardValidationException("转发正在变更，请稍后重试");
+        releaseAfterCompletion(rule.getId());
+        detach(rule,Set.of());
+    }
+    private void releaseAfterCompletion(long id){
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization(){
+            public void afterCompletion(int status){release(id);}
+        });
+    }
+    @Transactional
+    public void detach(Forward rule, Set<Long> retired){
+        lockOwner(rule.getUserId());
+        if (!lockRule(rule)) return;
+        Operation op=operation(rule.getId());
+        if (op==null) {
+            List<End> ends=db.query("SELECT t.in_node_id, IF(t.type=2,t.out_node_id,NULL) AS exit_id, COALESCE(g.id,0) AS grant_id "+
+                "FROM tunnel t LEFT JOIN user_tunnel g ON g.tunnel_id=t.id AND g.user_id=? WHERE t.id=?",
+                (rs,row)->new End(rs.getLong(1),rs.getObject(2,Long.class),rule.getId()+"_"+rule.getUserId()+"_"+rs.getLong(3)),rule.getUserId(),rule.getTunnelId());
+            if (ends.size()!=1)throw new ForwardValidationException("无法确认待清理规则的隧道或授权");
+            record(rule,rule.getTunnelId(),ends.get(0),ends.get(0),rule);
+            op=operation(rule.getId());
+        }
+        int mask=0;
+        for(CleanupResource r:resources(op)) if(!retired.contains(r.key().node())) mask |= r.bit() & op.remaining();
+        db.update("UPDATE forward_operation SET remaining=? WHERE forward_id=? AND token=?",mask,rule.getId(),op.token());
+        if(forwards.deleteById(rule.getId())!=1)throw new IllegalStateException("forward deletion lost");
+        if(mask==0)forgetDetached(rule.getId(),op.token());
+    }
+    @Transactional
+    public String create(Forward rule,Tunnel tunnel,UserTunnel grant) {
+        lockOwner(rule.getUserId());
+        if(!eligible(rule,tunnel,grant))return null;
+        if (!hasCreationCapacity(rule,tunnel,grant,1)) return null;
+        rule.setStatus(-3);
+        if(forwards.insert(rule)!=1)throw new IllegalStateException("forward insert");
+        if(!claim(rule.getId()))throw new IllegalStateException("new forward already claimed");
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization(){
+            public void afterCompletion(int status){if(status!=STATUS_COMMITTED)release(rule.getId());}
+        });
+        End next=end(rule,tunnel,grant);
+        return record(rule,tunnel.getId().intValue(),next,next,rule);
+    }
+    public End end(Forward rule,Tunnel tunnel,UserTunnel grant){
+        return new End(tunnel.getInNodeId(),Objects.equals(tunnel.getType(),2)?tunnel.getOutNodeId():null,
+            rule.getId()+"_"+rule.getUserId()+"_"+(grant==null?0:grant.getId()));
+    }
+    public void cancelTargetGrant(long owner,long tunnel){
+        db.update("UPDATE forward SET status=-2 WHERE user_id=? AND status IN (-3,-1) "+
+            "AND id IN (SELECT forward_id FROM forward_operation WHERE target_tunnel=?) ORDER BY id",owner,tunnel);
+    }
+    public void lockOwner(long owner){db.queryForList("SELECT id FROM user WHERE id=? FOR UPDATE",owner);}
+    private boolean eligible(Forward rule,Tunnel dest,UserTunnel grant){
+        int n=db.queryForObject("SELECT COUNT(*) FROM user u JOIN tunnel t ON t.id=? LEFT JOIN user_tunnel g ON g.user_id=u.id AND g.tunnel_id=t.id "+
+          "WHERE u.id=? AND u.status=1 AND t.status=1 AND ((g.id IS NULL AND u.role_id=0 AND ?=0) OR (g.id=? AND g.status=1 "+
+          "AND (u.exp_time IS NULL OR u.exp_time>?) AND (g.exp_time IS NULL OR g.exp_time>?) "+
+          "AND CAST(u.in_flow AS DECIMAL(32))+u.out_flow < CAST(u.flow AS DECIMAL(32))*1073741824 "+
+          "AND CAST(g.in_flow AS DECIMAL(32))+g.out_flow < CAST(g.flow AS DECIMAL(32))*1073741824))",
+          Integer.class,dest.getId(),rule.getUserId(),grant==null?0:grant.getId(),grant==null?0:grant.getId(),System.currentTimeMillis(),System.currentTimeMillis());
+        return n==1;
+    }
+    @Transactional
+    public String begin(Forward rule,Tunnel dest,UserTunnel grant,End oldEnd,Forward candidate){
+        lockOwner(rule.getUserId());
+        if(!eligible(rule,dest,grant))return null;
+        int changed=db.update("UPDATE forward SET status=-3 WHERE id=? AND status=? AND tunnel_id=?",rule.getId(),rule.getStatus(),rule.getTunnelId());
+        if(changed!=1)return null;
+        End next=end(rule,dest,grant);
+        return record(rule,dest.getId().intValue(),oldEnd,next,candidate);
+    }
+    @Transactional
+    public String beginRemoval(Forward rule,Tunnel tunnel,UserTunnel grant){
+        lockOwner(rule.getUserId());
+        if(!lockRule(rule) || currentToken(rule.getId())!=null)return null;
+        if(db.update("UPDATE forward SET status=-3 WHERE id=? AND status=? AND status NOT IN(-2,-3)",rule.getId(),rule.getStatus())!=1)return null;
+        End endpoint=end(rule,tunnel,grant);
+        return record(rule,rule.getTunnelId(),endpoint,endpoint,rule,"remove");
+    }
+    private String record(Forward rule,int tunnelId,End oldEnd,End next,Forward candidate){
+        return record(rule,tunnelId,oldEnd,next,candidate,"deploy");
+    }
+    private String record(Forward rule,int tunnelId,End oldEnd,End next,Forward candidate,String type){
+        String token=UUID.randomUUID().toString();
+        db.update("INSERT INTO forward_operation(forward_id,token,target_tunnel,old_entry,old_exit,old_name,new_entry,new_exit,new_name,new_targets,new_health,operation_type) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+          rule.getId(),token,tunnelId,oldEnd.entry(),oldEnd.exit(),oldEnd.name(),next.entry(),next.exit(),next.name(),candidate.getRemoteAddr(),candidate.getTargetHealthConfig(),type);
+        return token;
+    }
+    private boolean hasCreationCapacity(Forward rule,Tunnel dest,UserTunnel grant,int additional) {
+        if (grant==null) return true;
+        return db.queryForObject("SELECT EXISTS(SELECT 1 FROM user u JOIN user_tunnel g ON g.user_id=u.id "+
+            "WHERE u.id=? AND g.id=? AND g.tunnel_id=? AND (SELECT COUNT(*) FROM forward WHERE user_id=u.id)+? <= u.num "+
+            "AND (SELECT COUNT(*) FROM forward WHERE user_id=u.id AND tunnel_id=g.tunnel_id)+? <= g.num)",
+            Integer.class,rule.getUserId(),grant.getId(),dest.getId(),additional,additional)==1;
+    }
+    @Transactional
+    public boolean finishCreation(Forward rule,Tunnel dest,UserTunnel grant,String token,BooleanSupplier persist){
+        return finish(rule,dest,grant,token,()->{
+            if (hasCreationCapacity(rule,dest,grant,0)) return persist.getAsBoolean();
+            db.update("UPDATE forward SET status=-2 WHERE id=? AND status=-3",rule.getId());
+            return false;
+        });
+    }
+    @Transactional
+    public boolean finish(Forward rule,Tunnel dest,UserTunnel grant,String token,BooleanSupplier persist){
+        lockOwner(rule.getUserId());
+        if(!lockRule(rule) || !Objects.equals(token,currentToken(rule.getId())))return false;
+        if(!eligible(rule,dest,grant)){
+            db.update("UPDATE forward SET status=-2 WHERE id=? AND status=-3",rule.getId());
+            return false;
+        }
+        if(!persist.getAsBoolean())return false;
+        db.update("DELETE FROM forward_operation WHERE forward_id=? AND token=?",rule.getId(),token);
+        return true;
+    }
+    private String currentToken(long id){
+        List<String> rows=db.queryForList("SELECT token FROM forward_operation WHERE forward_id=? FOR UPDATE",String.class,id);
+        return rows.isEmpty()?null:rows.get(0);
+    }
+    public Operation operation(long id){
+        return operation(id,false);
+    }
+    private Operation operation(long id,boolean lock){
+        List<Operation> rows=db.query("SELECT * FROM forward_operation WHERE forward_id=?"+(lock ? " FOR UPDATE" : ""),(rs,i)->new Operation(rs.getString("token"),
+          new End(rs.getLong("old_entry"),rs.getObject("old_exit",Long.class),rs.getString("old_name")),
+          new End(rs.getLong("new_entry"),rs.getObject("new_exit",Long.class),rs.getString("new_name")),rs.getInt("remaining"),rs.getString("operation_type")),id);
+        return rows.isEmpty()?null:rows.get(0);
+    }
+    @Transactional
+    public boolean settled(Forward rule, Operation expected) {
+        long id = rule.getId();
+        lockOwner(rule.getUserId());
+        if (!lockRule(rule)) return false;
+        Operation current = operation(id, true);
+        if (!Objects.equals(expected == null ? null : expected.token(), current == null ? null : current.token())) {
+            return false;
+        }
+        if (current != null && resources(current).stream().anyMatch(r -> (current.remaining() & r.bit()) != 0)) {
+            return false;
+        }
+        boolean removed = current != null && "remove".equals(current.type())
+                && db.update("DELETE FROM forward WHERE id=? AND status=-3", id) == 1;
+        // Quota cancellation keeps the counters. Historical deployments remain repairable.
+        int changed = removed ? 1 : db.update("UPDATE forward SET status=IF(status=-2,0,-1) WHERE id=? AND status IN (-3,-2)", id);
+        if (changed == 1 && current != null) {
+            db.update("DELETE FROM forward_operation WHERE forward_id=? AND token=?", id, current.token());
+        }
+        return removed;
+    }
+}

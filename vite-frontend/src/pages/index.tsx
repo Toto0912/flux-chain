@@ -52,6 +52,8 @@ export default function IndexPage() {
   const [errors, setErrors] = useState<Partial<LoginForm>>({});
   const [showCaptcha, setShowCaptcha] = useState(false);
   const navigate = useNavigate();
+  const captchaTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(captchaTimer.current), []);
   const tacInstanceRef = useRef<any>(null);
   const captchaContainerRef = useRef<HTMLDivElement>(null);
   const [isWebView, setIsWebView] = useState(false);
@@ -119,11 +121,11 @@ export default function IndexPage() {
         validSuccess: (res: any, _: any, tac: any) => {
           
 
-          form.captchaId = res.data.validToken
+          setForm(prev => ({ ...prev, captchaId: res.data.validToken }));
 
           setShowCaptcha(false);
           tac.destroyWindow();
-          performLogin();
+          performLogin(res.data.validToken);
         },
         validFail: (_: any, _captcha: any, tac: any) => {
           tac.reloadCaptcha();
@@ -165,14 +167,14 @@ export default function IndexPage() {
   };
 
   // 执行登录请求
-  const performLogin = async () => {
+  const performLogin = async (captchaId = form.captchaId) => {
 
 
     try {
       const loginData: LoginData = {
         username: form.username.trim(),
         password: form.password,
-        captchaId: form.captchaId,
+        captchaId,
       };
 
       const response = await login(loginData);
@@ -234,7 +236,8 @@ export default function IndexPage() {
         // 需要验证码，显示验证码弹层
         setShowCaptcha(true);
         // 延时初始化验证码，确保DOM已渲染
-        setTimeout(() => {
+        clearTimeout(captchaTimer.current);
+        captchaTimer.current = setTimeout(() => {
           initCaptcha();
         }, 100);
       }
@@ -285,6 +288,7 @@ export default function IndexPage() {
                   variant="bordered"
                   isDisabled={loading}
                   isInvalid={!!errors.password}
+                  errorMessage={errors.password}
                 />
 
                 

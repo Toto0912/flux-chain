@@ -34,11 +34,12 @@ services:
 
   backend:
     logging: *default-logging
-    image: ${BACKEND_IMAGE:-ghcr.io/toto0912/flux-chain-backend:1.1.7}
+    image: ${BACKEND_IMAGE:-ghcr.io/toto0912/flux-chain-backend:1.1.8}
     build: ./springboot-backend
     container_name: springboot-backend
     restart: unless-stopped
     environment:
+      SUBSCRIPTION_PROXY_HOST: frontend
       DB_HOST: mysql
       DB_NAME: ${DB_NAME}
       DB_USER: ${DB_USER}
@@ -64,7 +65,7 @@ services:
 
   frontend:
     logging: *default-logging
-    image: ${FRONTEND_IMAGE:-ghcr.io/toto0912/flux-chain-frontend:1.1.7}
+    image: ${FRONTEND_IMAGE:-ghcr.io/toto0912/flux-chain-frontend:1.1.8}
     build: ./vite-frontend
     container_name: vite-frontend
     restart: unless-stopped

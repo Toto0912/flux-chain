@@ -46,4 +46,7 @@ public interface UserTunnelService extends IService<UserTunnel> {
      */
     R updateUserTunnel(UserTunnelUpdateDto updateDto);
 
+    /** 重新下发当前已保存的授权限速。 */
+    R retryGrantSpeed(int id, java.util.List<Long> ruleIds);
+
 }

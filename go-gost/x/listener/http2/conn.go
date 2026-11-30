@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	mdata "github.com/go-gost/core/metadata"
@@ -11,12 +12,13 @@ import (
 
 // a dummy HTTP2 server conn used by HTTP2 handler
 type conn struct {
-	md     mdata.Metadata
-	r      *http.Request
-	w      http.ResponseWriter
-	laddr  net.Addr
-	raddr  net.Addr
-	closed chan struct{}
+	closeOnce sync.Once
+	md        mdata.Metadata
+	r         *http.Request
+	w         http.ResponseWriter
+	laddr     net.Addr
+	raddr     net.Addr
+	closed    chan struct{}
 }
 
 func (c *conn) Read(b []byte) (n int, err error) {
@@ -28,11 +30,7 @@ func (c *conn) Write(b []byte) (n int, err error) {
 }
 
 func (c *conn) Close() error {
-	select {
-	case <-c.closed:
-	default:
-		close(c.closed)
-	}
+	c.closeOnce.Do(func() { close(c.closed) })
 	return nil
 }
 

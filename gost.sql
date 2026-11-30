@@ -96,7 +96,7 @@ CREATE TABLE `speed_limit` (
 --
 
 CREATE TABLE `statistics_flow` (
-  `id` int(10) NOT NULL,
+  `id` bigint(20) NOT NULL,
   `user_id` int(10) NOT NULL,
   `flow` bigint(20) NOT NULL,
   `total_flow` bigint(20) NOT NULL,
@@ -139,12 +139,15 @@ CREATE TABLE `user` (
   `id` int(10) NOT NULL,
   `user` varchar(100) NOT NULL,
   `pwd` varchar(100) NOT NULL,
+  `subscription_hash` varchar(64) NULL,
+  UNIQUE KEY ux_user_login (`user`),
   `role_id` int(10) NOT NULL,
   `exp_time` bigint(20) NOT NULL,
   `flow` bigint(20) NOT NULL,
   `in_flow` bigint(20) NOT NULL DEFAULT '0',
   `out_flow` bigint(20) NOT NULL DEFAULT '0',
   `flow_reset_time` bigint(20) NOT NULL,
+  `settled_period` int NULL,
   `num` int(10) NOT NULL,
   `created_time` bigint(20) NOT NULL,
   `updated_time` bigint(20) DEFAULT NULL,
@@ -156,7 +159,7 @@ CREATE TABLE `user` (
 --
 
 INSERT INTO `user` (`id`, `user`, `pwd`, `role_id`, `exp_time`, `flow`, `in_flow`, `out_flow`, `flow_reset_time`, `num`, `created_time`, `updated_time`, `status`) VALUES
-(1, 'admin_user', '3c85cdebade1c51cf64ca9f3c09d182d', 0, 2727251700000, 99999, 0, 0, 1, 99999, 1748914865000, 1754011744252, 1);
+(1, 'admin_user', '!bootstrap', 0, 2727251700000, 99999, 0, 0, 1, 99999, 1748914865000, 1754011744252, 1);
 
 -- --------------------------------------------------------
 
@@ -174,6 +177,7 @@ CREATE TABLE `user_tunnel` (
   `in_flow` bigint(20) NOT NULL DEFAULT '0',
   `out_flow` bigint(20) NOT NULL DEFAULT '0',
   `flow_reset_time` bigint(20) NOT NULL,
+  `settled_period` int NULL,
   `exp_time` bigint(20) NOT NULL,
   `status` int(10) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -277,7 +281,7 @@ ALTER TABLE `speed_limit`
 -- 使用表AUTO_INCREMENT `statistics_flow`
 --
 ALTER TABLE `statistics_flow`
-  MODIFY `id` int(10) NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=1;
+  MODIFY `id` bigint(20) NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=1;
 
 --
 -- 使用表AUTO_INCREMENT `tunnel`
@@ -338,3 +342,28 @@ CREATE TABLE IF NOT EXISTS `forward_chain` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_forward_chain_entry_port` (`in_node_id`, `in_port`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS forward_operation (
+  forward_id bigint NOT NULL PRIMARY KEY,
+  token char(36) NOT NULL,
+  target_tunnel int NOT NULL,
+  old_entry bigint NOT NULL, old_exit bigint NULL, old_name varchar(120) NOT NULL,
+  new_entry bigint NOT NULL, new_exit bigint NULL, new_name varchar(120) NOT NULL,
+  remaining int NOT NULL DEFAULT -1,
+  operation_type varchar(16) NOT NULL DEFAULT 'deploy',
+  new_targets longtext, new_health longtext
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS tunnel_sync (
+ tunnel_id BIGINT NOT NULL, forward_id BIGINT NOT NULL, generation CHAR(36) NOT NULL, last_attempt BIGINT NOT NULL DEFAULT 0,
+ PRIMARY KEY(tunnel_id,forward_id)
+) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS chain_cleanup (
+ chain_id BIGINT NOT NULL PRIMARY KEY, kind VARCHAR(16) NOT NULL, resources LONGTEXT NOT NULL,
+ previous_config LONGTEXT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS limiter_cleanup (
+ node_id BIGINT NOT NULL, limiter_id BIGINT NOT NULL, version CHAR(36) NOT NULL,
+ PRIMARY KEY(node_id,limiter_id)
+) ENGINE=InnoDB;

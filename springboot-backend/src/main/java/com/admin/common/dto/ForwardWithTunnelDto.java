@@ -18,6 +18,10 @@ public class ForwardWithTunnelDto {
      * 转发记录ID
      */
     private Long id;
+    private String operationType;
+    private Integer remaining;
+    private boolean recoveryEligible;
+    private String pendingReason;
     
 
     /**

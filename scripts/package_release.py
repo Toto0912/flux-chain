@@ -8,19 +8,19 @@ import shutil
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = (ROOT / "VERSION").read_text().strip()
+VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
 RESOURCES = ["docker-compose-v4.yml", "docker-compose-v6.yml", "gost.sql",
              "springboot-backend/src/main/resources/db/upgrade_forward_chain.sql"]
 
 def archive(path, entries):
-    with path.open("wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as zipped:
+    with path.open("wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as zipped:
         with tarfile.open(fileobj=zipped, mode="w") as tar:
             for source, name in entries:
                 info = tar.gettarinfo(str(source), arcname=name)
                 info.uid = info.gid = 0
                 info.uname = info.gname = ""
                 info.mtime = 0
-                info.mode = 0o755 if name.endswith(".sh") else 0o644
+                info.mode = 0o755 if name.endswith(".sh") or name in {"artifacts/gost-linux-amd64", "artifacts/gost-linux-arm64"} else 0o644
                 with source.open("rb") as f:
                     tar.addfile(info, f)
 
@@ -51,10 +51,14 @@ def main():
         entries += [(image, "images/panel-images.tar.gz")]
         entries += [(args.nodes / ("gost-linux-" + arch), "artifacts/gost-linux-" + arch) for arch in ["amd64", "arm64"]]
         archive(out / f"fluxchain-offline-amd64-v{VERSION}.tar.gz", entries)
-    assets = sorted(p for p in out.iterdir() if p.is_file() and p.name != "SHA256SUMS")
+    names = ["install.sh", "panel_install.sh", "gost-linux-amd64", "gost-linux-arm64", f"fluxchain-panel-v{VERSION}.tar.gz"]
+    if args.offline:
+        names.extend([image.name, f"fluxchain-offline-amd64-v{VERSION}.tar.gz"])
+    assets = sorted(out / name for name in names)
     with (out / "SHA256SUMS").open("w", encoding="ascii", newline="\n") as manifest:
         for asset in assets:
-            digest = hashlib.file_digest(asset.open("rb"), "sha256").hexdigest()
+            with asset.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
             manifest.write(f"{digest}  {asset.name}\n")
     print(f"Release v{VERSION}: {len(assets)} assets in {out}")
 

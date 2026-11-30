@@ -32,10 +32,21 @@ public class GlobalExceptionHandler {
         return R.err(401, e.getMessage());
     }
 
+    @ExceptionHandler(ForwardValidationException.class)
+    public R forwardValidation(ForwardValidationException error) {return R.err(400,error.getMessage());}
+
+    @ExceptionHandler(org.springframework.dao.DuplicateKeyException.class)
+    public R duplicate(org.springframework.dao.DuplicateKeyException failure) {
+        String message = java.util.Objects.toString(failure.getMostSpecificCause().getMessage(), "");
+        return R.err(409, message.contains("ux_user_login") ? "用户名已存在" : "记录已存在");
+    }
+
     @ExceptionHandler(value = Exception.class)
     public R Exception(Exception e){
-        log.info("异常：----------------{}", e.getMessage());
-        return R.err(-2, e.getMessage());
+        String ref=java.util.UUID.randomUUID().toString();
+        StackTraceElement site=java.util.Arrays.stream(e.getStackTrace()).filter(frame->frame.getClassName().startsWith("com.admin.")).findFirst().orElse(null);
+        log.warn("请求异常 {} {} {}", ref,e.getClass().getSimpleName(),site);
+        return R.err(-2,"请求处理失败 ("+ref+")");
     }
 
 }

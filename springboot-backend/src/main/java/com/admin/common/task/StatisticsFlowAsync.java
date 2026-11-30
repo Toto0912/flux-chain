@@ -63,9 +63,9 @@ public class StatisticsFlowAsync {
             );
 
             long currentTotalFlow = currentFlow;
-            long incrementFlow = currentTotalFlow;
+            long incrementFlow = 0;
             
-            if (lastFlowRecord != null) {
+            if (lastFlowRecord != null && lastFlowRecord.getCreatedTime() / 3600000 == time / 3600000 - 1) {
                 long lastTotalFlow = lastFlowRecord.getTotalFlow();
                 incrementFlow = currentTotalFlow - lastTotalFlow;
                 
