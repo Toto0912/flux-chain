@@ -90,8 +90,11 @@ jobs:
         include:
           - component: backend
             context: springboot-backend
+            build_args: |
+              UBUNTU_MIRROR=http://azure.archive.ubuntu.com/ubuntu/
           - component: frontend
             context: vite-frontend
+            build_args: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -106,6 +109,7 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ghcr.io/toto0912/flux-chain-${{ matrix.component }}:${{ github.ref_name }}
+          build-args: ${{ matrix.build_args }}
           labels: |
             org.opencontainers.image.source=https://github.com/Toto0912/flux-chain
             org.opencontainers.image.version=${{ github.ref_name }}
