@@ -102,8 +102,8 @@ interface ForwardForm {
 }
 
 const PROBE_MODE_LABELS: Record<ForwardProbeMode, string> = {
-  tcp: "TCP建连延迟",
-  udp_stun: "UDP STUN到Google延迟",
+  tcp: "TCP 建连延迟",
+  udp_stun: "UDP STUN 到 Google",
   udp_echo: "UDP 回显",
 };
 

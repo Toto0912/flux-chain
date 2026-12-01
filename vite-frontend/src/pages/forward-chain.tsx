@@ -520,7 +520,7 @@ export default function ForwardChainPage() {
                 const mode = Array.from(keys)[0];
                 if (mode === "tcp" || mode === "udp_stun" || mode === "udp_echo") setForm(f => ({ ...f, probeMode: mode }));
               }}>
-              <SelectItem key="tcp">TCP 建连到业务目标</SelectItem>
+              <SelectItem key="tcp">TCP 建连延迟</SelectItem>
               <SelectItem key="udp_stun">UDP STUN 到 Google</SelectItem>
               <SelectItem key="udp_echo">UDP 回显</SelectItem>
             </Select>
