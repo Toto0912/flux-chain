@@ -10,6 +10,8 @@ CREATE TABLE IF NOT EXISTS `forward_chain` (
   `in_port` int NOT NULL,
   `target_host` varchar(255) NOT NULL,
   `target_port` int NOT NULL,
+  `remote_addr` longtext NULL,
+  `strategy` varchar(32) NOT NULL DEFAULT 'fifo',
   `protocol` varchar(20) NOT NULL DEFAULT 'tls',
   `hops_json` longtext NOT NULL,
   `paths_json` longtext NOT NULL,
@@ -161,3 +163,33 @@ CREATE TABLE IF NOT EXISTS limiter_cleanup (
 
 SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='tunnel_sync' AND column_name='last_attempt'),'SELECT 1','ALTER TABLE tunnel_sync ADD last_attempt BIGINT NOT NULL DEFAULT 0');
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+-- 转发链多目标地址与负载策略（兼容 MySQL 5.7，不在 LONGTEXT 上设置 DEFAULT）。
+SET @chain_remote_addr_migration = IF(
+  EXISTS (SELECT 1 FROM information_schema.COLUMNS
+          WHERE table_schema = DATABASE() AND table_name = 'forward_chain' AND column_name = 'remote_addr'),
+  'SELECT 1',
+  'ALTER TABLE `forward_chain` ADD COLUMN `remote_addr` longtext NULL AFTER `target_port`'
+);
+PREPARE chain_remote_addr_stmt FROM @chain_remote_addr_migration;
+EXECUTE chain_remote_addr_stmt;
+DEALLOCATE PREPARE chain_remote_addr_stmt;
+
+UPDATE `forward_chain`
+SET `remote_addr` = CASE
+  WHEN `target_host` LIKE '%:%' AND `target_host` NOT LIKE '[%]'
+    THEN CONCAT('[', `target_host`, ']:', `target_port`)
+  ELSE CONCAT(`target_host`, ':', `target_port`)
+END
+WHERE (`remote_addr` IS NULL OR `remote_addr` = '')
+  AND `target_host` IS NOT NULL AND `target_host` != '' AND `target_port` IS NOT NULL;
+
+SET @chain_strategy_migration = IF(
+  EXISTS (SELECT 1 FROM information_schema.COLUMNS
+          WHERE table_schema = DATABASE() AND table_name = 'forward_chain' AND column_name = 'strategy'),
+  'SELECT 1',
+  'ALTER TABLE `forward_chain` ADD COLUMN `strategy` varchar(32) NOT NULL DEFAULT ''fifo'' AFTER `remote_addr`'
+);
+PREPARE chain_strategy_stmt FROM @chain_strategy_migration;
+EXECUTE chain_strategy_stmt;
+DEALLOCATE PREPARE chain_strategy_stmt;

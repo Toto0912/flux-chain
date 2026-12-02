@@ -17,10 +17,11 @@ func init() {
 }
 
 type probeHandler struct {
-	nextHop    string
-	echoTarget string
-	key        []byte
-	echoKey    []byte
+	nextHop     string
+	echoTarget  string
+	echoTargets []string
+	key         []byte
+	echoKey     []byte
 }
 
 func newHandler(_ ...handler.Option) handler.Handler {
@@ -29,13 +30,19 @@ func newHandler(_ ...handler.Option) handler.Handler {
 
 func (h *probeHandler) Init(metadata md.Metadata) error {
 	h.nextHop = mdutil.GetString(metadata, "nextHop")
-	h.echoTarget = mdutil.GetString(metadata, "echoTarget")
+	h.echoTarget = strings.TrimSpace(mdutil.GetString(metadata, "echoTarget"))
+	h.echoTargets = nil
+	for _, target := range mdutil.GetStrings(metadata, "echoTargets") {
+		if trimmed := strings.TrimSpace(target); trimmed != "" {
+			h.echoTargets = append(h.echoTargets, trimmed)
+		}
+	}
 	key, err := stunprobe.ParseKey(mdutil.GetString(metadata, "fluxchainStunKey"))
 	if err != nil {
 		return err
 	}
 	h.key = key
-	if h.echoTarget != "" {
+	if h.echoTarget != "" || len(h.echoTargets) > 0 {
 		rawEchoKey := strings.TrimSpace(mdutil.GetString(metadata, "udpEchoKey"))
 		if rawEchoKey != "" {
 			echoKey, err := stunprobe.ParseEchoKey(rawEchoKey)
@@ -62,7 +69,7 @@ func (h *probeHandler) Handle(ctx context.Context, conn net.Conn, _ ...handler.H
 	if err != nil {
 		return err
 	}
-	reply, err := stunprobe.Relay(ctx, h.nextHop, h.echoTarget, packet[:n], h.key, h.echoKey)
+	reply, err := stunprobe.RelayTargets(ctx, h.nextHop, h.echoTargets, h.echoTarget, packet[:n], h.key, h.echoKey)
 	if err != nil || reply == nil {
 		return err
 	}

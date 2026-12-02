@@ -31,7 +31,7 @@ class ForwardChainProbeGenerationTest {
         ForwardChainMapper mapper = mock(ForwardChainMapper.class);
         ReflectionTestUtils.setField(service, "baseMapper", mapper);
         when(mapper.selectById(any())).thenReturn(current);
-        ForwardChainProbeStatus result = ReflectionTestUtils.invokeMethod(service, "applyProbeResults", snapshot, new JSONArray());
+        ForwardChainProbeStatus result = ReflectionTestUtils.invokeMethod(service, "applyProbeResults", snapshot, new JSONArray(), java.util.List.of(), null, false);
         assertEquals(ForwardChainProbeStatus.State.CANCELLED, result.state());
         verify(mapper, never()).update(any(), any());
     }
@@ -88,5 +88,21 @@ class ForwardChainProbeGenerationTest {
         current.setInFlow(65536L);
         current.setSelectedPathIndex(3);
         assertTrue((Boolean) ReflectionTestUtils.invokeMethod(new ForwardChainServiceImpl(), "sameDeployment", snapshot, current));
+    }
+
+    @Test void changedRemoteAddrOrStrategyRejectsInFlightProbes() {
+        ForwardChain snapshot = chain("tls", "{\"2\":28200}");
+        snapshot.setRemoteAddr("10.0.0.1:80,10.0.0.2:80");
+        snapshot.setStrategy("fifo");
+
+        ForwardChain changedTargets = chain("tls", "{\"2\":28200}");
+        changedTargets.setRemoteAddr("10.0.0.1:80,10.0.0.3:80");
+        changedTargets.setStrategy("fifo");
+        staleProbeDoesNotWrite(snapshot, changedTargets);
+
+        ForwardChain changedStrategy = chain("tls", "{\"2\":28200}");
+        changedStrategy.setRemoteAddr("10.0.0.1:80,10.0.0.2:80");
+        changedStrategy.setStrategy("latency");
+        staleProbeDoesNotWrite(snapshot, changedStrategy);
     }
 }

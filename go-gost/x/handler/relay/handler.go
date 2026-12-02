@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/go-gost/core/chain"
 	"github.com/go-gost/core/handler"
 	"github.com/go-gost/core/hop"
 	"github.com/go-gost/core/limiter"
@@ -17,6 +18,7 @@ import (
 	"github.com/go-gost/core/recorder"
 	"github.com/go-gost/relay"
 	ctxvalue "github.com/go-gost/x/ctx"
+	"github.com/go-gost/x/internal/util/forwardhealth"
 	stats_util "github.com/go-gost/x/internal/util/stats"
 	"github.com/go-gost/x/internal/util/stunprobe"
 	tls_util "github.com/go-gost/x/internal/util/tls"
@@ -39,6 +41,7 @@ func init() {
 }
 
 type relayHandler struct {
+	*forwardhealth.BusinessTarget
 	hop      hop.Hop
 	md       metadata
 	options  handler.Options
@@ -98,6 +101,7 @@ func (h *relayHandler) Init(md md.Metadata) (err error) {
 // Forward implements handler.Forwarder.
 func (h *relayHandler) Forward(hop hop.Hop) {
 	h.hop = hop
+	h.BusinessTarget = forwardhealth.TrackBusinessTarget(h.options.Service, hop)
 }
 
 func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handler.HandleOption) (err error) {
@@ -244,7 +248,9 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
 	}
 	ro.Host = address
 
-	if h.hop != nil {
+	// Only authenticated UDP CONNECT requests to explicitly configured probe destinations bypass the business selector.
+	udpProbe := len(h.md.udpProbeTargets) > 0 && network == "udp" && (req.Cmd&relay.CmdMask == relay.CmdConnect || req.Cmd&relay.CmdMask == 0) && h.md.udpProbeTargets[probeAddressKey(address)]
+	if h.hop != nil && !udpProbe && !h.isDirectProbeTarget(network, address) {
 		// forward mode
 		return h.handleForward(ctx, conn, network, log)
 	}
@@ -259,6 +265,28 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
 		resp.WriteTo(conn)
 		return ErrUnknownCmd
 	}
+}
+
+func (h *relayHandler) isDirectProbeTarget(network, address string) bool {
+	if !h.md.directProbe || h.hop == nil || address == "" {
+		return false
+	}
+	switch network {
+	case "tcp", "tcp4", "tcp6":
+	default:
+		return false
+	}
+	lister, ok := h.hop.(interface{ Nodes() []*chain.Node })
+	if !ok {
+		return false
+	}
+	key := probeAddressKey(address)
+	for _, node := range lister.Nodes() {
+		if node != nil && probeAddressKey(node.Addr) == key {
+			return true
+		}
+	}
+	return false
 }
 
 // Close implements io.Closer interface.

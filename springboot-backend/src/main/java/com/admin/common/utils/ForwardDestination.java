@@ -30,10 +30,11 @@ public final class ForwardDestination {
             try { if (URI.create("http://" + host).getHost() == null) throw invalid(); }
             catch (IllegalArgumentException ex) { throw invalid(); }
         } else {
-            String[] parts = host.split("\\.", -1);
+            String labels = host.endsWith(".") ? host.substring(0, host.length() - 1) : host;
+            String[] parts = labels.split("\\.", -1);
             if (host.matches("[0-9.]+")) {
                 validateIPv4(host);
-            } else if (host.length() > 253 || !Arrays.stream(parts).allMatch(part -> LABEL.matcher(part).matches())) throw invalid();
+            } else if (labels.length() > 253 || !Arrays.stream(parts).allMatch(part -> LABEL.matcher(part).matches())) throw invalid();
         }
         return host + ":" + port;
     }

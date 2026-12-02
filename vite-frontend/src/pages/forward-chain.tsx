@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Accordion, AccordionItem } from "@heroui/accordion";
 import { Card, CardBody, CardFooter, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
-import { Input } from "@heroui/input";
+import { Input, Textarea } from "@heroui/input";
 import { Select, SelectItem } from "@heroui/select";
 import { Modal, ModalBody, ModalContent, ModalFooter, ModalHeader } from "@heroui/modal";
 import { Chip } from "@heroui/chip";
@@ -14,12 +14,16 @@ import { CSS } from "@dnd-kit/utilities";
 import toast from "react-hot-toast";
 import { createForwardChain, deleteForwardChain, getForwardChainList, getNodeList, requestForwardChainProbe, setForwardChainStatus, updateForwardChain, updateForwardChainOrder, type ForwardChainProbeStatus } from "@/api";
 import { UDP_ECHO_PORT, UdpEchoInstall, parseUdpEchoPort } from "@/components/udp-echo-install";
+import { writeClipboard } from "@/utils/clipboard";
+import { targetKey, normalizeTarget, validTarget } from "@/utils/fields";
 
 type NodeItem = { id: number; name: string; serverIp: string; status: number; portSta: number; portEnd: number };
 type HopForm = { nodeIds: number[] };
 type PathHop = { nodeName: string; port?: number };
-type ChainPath = { name: string; hops: PathHop[]; available: boolean; latencyMs?: number | null; error?: string | null };
+type ProbeSample = { target: string; latencyMs?: number | null; error?: string | null };
+type ChainPath = { name: string; hops: PathHop[]; available: boolean; latencyMs?: number | null; error?: string | null; probeTarget?: string | null; probeSamples?: ProbeSample[]; activeTarget?: string; activeTargetLatency?: number | null; pathPending?: boolean; probeWarning?: string; pairPending?: boolean };
 type ProbeMode = "tcp" | "udp_stun" | "udp_echo";
+type LoadStrategy = "fifo" | "round" | "rand" | "latency";
 type ChainItem = {
   pendingOperation?: string;
   pendingResources?: string;
@@ -31,6 +35,9 @@ type ChainItem = {
   inPort: number;
   targetHost: string;
   targetPort: number;
+  remoteAddr?: string | null;
+  lastBusinessTarget?: string | null;
+  strategy?: LoadStrategy | string | null;
   protocol: string;
   probeMode?: ProbeMode;
   udpEchoPort?: number;
@@ -45,12 +52,36 @@ type ChainItem = {
   outFlow: number;
   manualProbe?: ForwardChainProbeStatus | null;
 };
-type ChainForm = { id?: number; name: string; inNodeId: number | null; inPort: string; targetHost: string; targetPort: string; protocol: string; probeMode: ProbeMode; udpEchoPort: string; probeIntervalSeconds: string; probeTimeoutSeconds: string; switchThresholdMs: string; hops: HopForm[] };
+type ChainForm = { id?: number; name: string; inNodeId: number | null; inPort: string; remoteAddr: string; strategy: LoadStrategy; protocol: string; probeMode: ProbeMode; udpEchoPort: string; probeIntervalSeconds: string; probeTimeoutSeconds: string; switchThresholdMs: string; hops: HopForm[] };
 type ViewMode = "direct" | "grouped";
 type OwnerGroup = { name: string; entries: Map<number, ChainItem[]>; chainCount: number };
 const viewModeKey = "forwardChainViewMode";
 const MIN_PROBE_INTERVAL_SECONDS = 5;
-const emptyForm = (): ChainForm => ({ name: "", inNodeId: null, inPort: "", targetHost: "", targetPort: "", protocol: "tls", probeMode: "tcp", udpEchoPort: "", probeIntervalSeconds: "300", probeTimeoutSeconds: "3", switchThresholdMs: "1000", hops: [{ nodeIds: [] }, { nodeIds: [] }] });
+const MAX_CHAIN_TARGETS = 4;
+const strategyOptions: { key: LoadStrategy; label: string }[] = [
+  { key: "fifo", label: "主备模式 - 自上而下" },
+  { key: "round", label: "轮询模式 - 依次轮换" },
+  { key: "rand", label: "随机模式 - 随机选择" },
+  { key: "latency", label: "最低延迟 - 路径与目标组合" },
+];
+const strategyLabels: Record<LoadStrategy, string> = {
+  fifo: "主备",
+  round: "轮询",
+  rand: "随机",
+  latency: "最低延迟",
+};
+const normalizedStrategy = (value?: string | null): LoadStrategy =>
+  value === "round" || value === "rand" || value === "latency" ? value : "fifo";
+const parseTargetLines = (raw: string): string[] =>
+  raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+const splitTargetHostPort = (normalizedTarget: string) => {
+  const colon = normalizedTarget.lastIndexOf(":");
+  const rawHost = colon > 0 ? normalizedTarget.slice(0, colon) : normalizedTarget;
+  const host = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+  const port = Number(normalizedTarget.slice(colon + 1));
+  return { host, port };
+};
+const emptyForm = (): ChainForm => ({ name: "", inNodeId: null, inPort: "", remoteAddr: "", strategy: "fifo", protocol: "tls", probeMode: "tcp", udpEchoPort: "", probeIntervalSeconds: "300", probeTimeoutSeconds: "3", switchThresholdMs: "1000", hops: [{ nodeIds: [] }, { nodeIds: [] }] });
 const stunTarget = "stun.l.google.com:19302";
 const latencyLabel = (ms: number, udp: boolean) => `${Number(ms).toFixed(1)} ms${udp ? " RTT" : ""}`;
 const parseJson = <T,>(raw: string | undefined, fallback: T): T => { try { return raw ? JSON.parse(raw) as T : fallback; } catch { return fallback; } };
@@ -70,6 +101,45 @@ const formatAddress = (host: string, port: number) => {
   const address = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
   return `${address}:${port}`;
 };
+const chainTargets = (chain: ChainItem): string[] => {
+  if (chain.remoteAddr && chain.remoteAddr.trim()) {
+    const items = chain.remoteAddr.split(",").map(s => s.trim()).filter(Boolean);
+    if (items.length > 0) {
+      const seen = new Set<string>();
+      return items.filter(item => {
+        const key = validTarget(item) ? targetKey(item) : item;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+  }
+  return chain.targetHost && chain.targetPort ? [formatAddress(chain.targetHost, chain.targetPort)] : [];
+};
+
+function pathTargetLabel(targets: string[], strategy: LoadStrategy, path: ChainPath, mode?: ProbeMode, lastBusinessTarget?: string | null): string {
+  if (targets.length === 0) return "目标待确认";
+  if (targets.length === 1) return targets[0];
+  if (strategy === "round" || strategy === "rand") {
+    return lastBusinessTarget && targets.includes(lastBusinessTarget) ? lastBusinessTarget : "暂无业务目标记录";
+  }
+  if (strategy === "latency") {
+    if (path.pairPending) return "目标待节点确认";
+    return path.activeTarget || "等待首次组合探测";
+  }
+  if (strategy === "fifo" && path.available && path.probeTarget && validTarget(path.probeTarget) && mode !== "udp_stun") {
+    const probeKey = targetKey(path.probeTarget);
+    const matched = targets.filter(target => {
+      if (!validTarget(target)) return false;
+      const key = targetKey(target);
+      return mode === "udp_echo"
+        ? splitTargetHostPort(key).host === splitTargetHostPort(probeKey).host
+        : key === probeKey;
+    });
+    if (matched.length > 0) return matched.join(" / ");
+  }
+  return targets.join(" / ");
+}
 
 function groupByUserAndEntry(chains: ChainItem[]) {
   const users = new Map<number | null, OwnerGroup>();
@@ -94,6 +164,7 @@ const linkProtocols = [
   { key: "tcp", label: "TCP（不额外加密）" },
   { key: "udp", label: "UDP（不额外加密）" },
 ];
+const supportsUdpProbe = (protocol: string) => protocol === "udp" || protocol === "quic";
 const linkDescription = (protocol: string) => protocol === "udp"
   ? "UDP 业务逐跳使用原生 UDP，TCP 业务使用配套的明文 TCP 链路，两者同步选路。"
   : protocol === "tcp"
@@ -107,26 +178,42 @@ type ChainCardProps = {
   entryNode?: NodeItem;
   sortDisabled: boolean;
   requestingProbe: boolean;
+  onShowTargets: (title: string, targets: string[]) => void;
   onEdit: () => void;
   onProbe: () => void;
   onToggle: () => void;
   onDelete: () => void;
 };
 
-function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onEdit, onProbe, onToggle, onDelete }: ChainCardProps) {
+function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onShowTargets, onEdit, onProbe, onToggle, onDelete }: ChainCardProps) {
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } =
     useSortable({ id: chain.id, disabled: sortDisabled });
   const paths = parseJson<ChainPath[]>(chain.pathsJson, []);
   const selected = paths[chain.selectedPathIndex];
+  const targets = chainTargets(chain);
+  const strategy = normalizedStrategy(chain.strategy);
   const udpProbe = chain.probeMode === "udp_stun" || chain.probeMode === "udp_echo";
-  const probeDescription = chain.probeMode === "udp_echo"
-    ? `UDP 回显往返延迟至 ${formatAddress(chain.targetHost, chain.udpEchoPort || UDP_ECHO_PORT)}`
-    : chain.probeMode === "udp_stun" ? `UDP 往返延迟至 ${stunTarget}` : "TCP 建连耗时至业务目标";
+  const benchmarkTarget = selected?.probeTarget || paths[0]?.probeTarget;
+  const hasSamples = !!selected?.probeSamples?.length;
+  const pairMode = strategy === "latency" && targets.length > 1;
+  const probeDescription = pairMode
+    ? "每轮测量所有候选路径与目标。路径详情显示该路径的最低测量值；当前组合按切换阈值保持或切换。UDP 回显按目标主机测量，同一主机的多个业务端口共享回显延迟。"
+    : hasSamples
+    ? "先比较本轮可达目标数，再按所有并列路径共同可达目标的平均延迟和切换阈值选路。各路径展示自身可达样本的平均值。"
+    : chain.probeMode === "udp_echo"
+    ? `UDP 回显往返延迟至 ${benchmarkTarget || formatAddress(chain.targetHost, chain.udpEchoPort || UDP_ECHO_PORT)}`
+    : chain.probeMode === "udp_stun"
+      ? `UDP 往返延迟至 ${stunTarget}`
+      : benchmarkTarget
+        ? `TCP 建连耗时至 ${benchmarkTarget}`
+        : "TCP 建连耗时至业务目标";
   const running = chain.status === 1;
   const probeState = chain.manualProbe?.state;
   const probePending = probeState === "QUEUED" || probeState === "RUNNING";
   const flow = formatFlow((chain.inFlow || 0) + (chain.outFlow || 0));
-  const latency = selected?.available && selected.latencyMs != null ? latencyLabel(selected.latencyMs, udpProbe) : "—";
+  const displayedLatency = pairMode ? selected?.activeTargetLatency : selected?.latencyMs;
+  const latency = selected?.available && displayedLatency != null ? latencyLabel(displayedLatency, udpProbe) : "—";
+  const targetSummary = targets.length > 1 ? `${targets[0]} (+${targets.length - 1})` : (targets[0] || formatAddress(chain.targetHost, chain.targetPort));
 
   return (
     <article ref={setNodeRef} aria-label={chain.name} className={isDragging ? "relative z-10 min-w-0 opacity-80" : "min-w-0"}
@@ -153,13 +240,29 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onEdit, on
         <CardBody className="min-w-0 gap-3 px-3 pb-3 pt-0 sm:px-4">
           <dl className="grid gap-1 rounded-md border border-default-200 bg-default-50 px-2.5 py-2 text-xs dark:bg-default-100/50">
             <div className="flex items-start gap-2"><dt className="shrink-0 text-default-500">入口</dt><dd className="min-w-0 break-all font-mono">{formatAddress(entryNode?.serverIp || "", chain.inPort)}</dd></div>
-            <div className="flex items-start gap-2"><dt className="shrink-0 text-default-500">目标</dt><dd className="min-w-0 break-all font-mono">{formatAddress(chain.targetHost, chain.targetPort)}</dd></div>
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex min-w-0 items-start gap-2">
+                <dt className="shrink-0 text-default-500">目标</dt>
+                <dd className="min-w-0 break-all font-mono">
+                  {targets.length > 1 ? (
+                    <button type="button" onClick={() => onShowTargets(`${chain.name} 目标地址`, targets)}
+                      className="text-left text-primary hover:underline focus-visible:outline focus-visible:outline-primary">
+                      {targetSummary}
+                    </button>
+                  ) : targetSummary}
+                </dd>
+              </div>
+              {targets.length > 1 && <Chip size="sm" variant="flat" className="h-5 shrink-0 text-[11px]">{strategyLabels[strategy]}</Chip>}
+            </div>
           </dl>
           <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
-            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1"><dt className="text-default-500">探测延迟</dt><dd className="font-medium tabular-nums text-primary">{latency}</dd></div>
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1"><dt className="text-default-500">{pairMode ? "当前组合延迟" : hasSamples ? "可达目标平均延迟" : "探测延迟"}</dt><dd className="font-medium tabular-nums text-primary">{latency}</dd></div>
             <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1"><dt className="text-default-500">入口流量</dt><dd className="font-medium tabular-nums">{flow}</dd></div>
-            <div className="col-span-2 flex items-start gap-2"><dt className="shrink-0 text-default-500">当前路径</dt><dd className="min-w-0 break-words">{selected ? pathLabel(selected) : "等待探测"}</dd></div>
+            <div className="col-span-2 flex items-start gap-2"><dt className="shrink-0 text-default-500">当前路径</dt><dd className="min-w-0 break-all" title={targets.length > 1 && (strategy === "round" || strategy === "rand") ? "最近一次业务连接选中的目标" : undefined}>
+              {selected?.pathPending && "入口待节点确认，上次确认路径："}{selected ? [pathLabel(selected), pathTargetLabel(targets, strategy, selected, chain.probeMode, chain.lastBusinessTarget)].filter(Boolean).join(" → ") : "等待探测"}
+            </dd></div>
           </dl>
+          {selected?.probeWarning && <p role="status" className="text-xs text-warning">{selected.probeWarning}</p>}
           <details className="min-w-0 border-t border-divider pt-2">
             <summary className="cursor-pointer break-words py-0.5 text-xs text-default-600 hover:text-foreground">查看所有路径探测结果{paths.length > 0 && <span className="ml-2 tabular-nums text-default-500">{paths.length} 条</span>}</summary>
             <div className="mt-2 grid gap-1.5 text-xs">
@@ -167,7 +270,13 @@ function ChainCard({ chain, entryNode, sortDisabled, requestingProbe, onEdit, on
               {paths.length === 0 ? <p className="text-default-500">等待探测</p> : paths.map((path, index) => (
                 <div key={path.name} className="flex min-w-0 flex-wrap justify-between gap-x-3 gap-y-1 rounded-md border border-divider px-2 py-1.5">
                   <span className="min-w-0 break-words">{index === chain.selectedPathIndex && <span className="mr-1.5 text-primary">当前</span>}{pathLabel(path)}</span>
-                  <span className="min-w-0 break-words tabular-nums text-default-600">{path.available && path.latencyMs != null ? latencyLabel(path.latencyMs, udpProbe) : (path.error || "等待探测/不可用")}</span>
+                  <span className="min-w-0 break-words tabular-nums text-default-600">
+                    {path.probeSamples && `可达 ${path.probeSamples.filter(s => s.latencyMs != null).length}/${path.probeSamples.length} · `}
+                    {path.available && path.latencyMs != null ? latencyLabel(path.latencyMs, udpProbe) : (path.error || "等待探测/不可用")}
+                  </span>
+                  {path.probeSamples?.map(sample => (
+                    <div key={sample.target} className="w-full break-all text-default-500">{sample.target} · {sample.latencyMs == null ? sample.error || "不可达" : latencyLabel(sample.latencyMs, udpProbe)}</div>
+                  ))}
                 </div>
               ))}
             </div>
@@ -238,6 +347,7 @@ export default function ForwardChainPage() {
   const [viewMode, setViewMode] = useState<ViewMode>(() => window.localStorage.getItem(viewModeKey) === "grouped" ? "grouped" : "direct");
   const [savingOrder, setSavingOrder] = useState(false);
   const [requestingProbes, setRequestingProbes] = useState<Set<number>>(() => new Set());
+  const [targetModal, setTargetModal] = useState<{ title: string; targets: string[] } | null>(null);
   const orderPending = useRef(false);
   const lastLoad = useRef(0);
   const sensors = useSensors(
@@ -336,7 +446,21 @@ export default function ForwardChainPage() {
       return true;
     }) }));
     if (removedDuplicates) toast("已从表单中移除重复节点，请确认各跳候选服务器后保存");
-    setForm({ id: chain.id, name: chain.name, inNodeId: chain.inNodeId, inPort: String(chain.inPort), targetHost: chain.targetHost, targetPort: String(chain.targetPort), protocol: chain.protocol || "tls", probeMode: chain.probeMode ?? "tcp", udpEchoPort: chain.udpEchoPort && chain.udpEchoPort !== UDP_ECHO_PORT ? String(chain.udpEchoPort) : "", probeIntervalSeconds: String(chain.probeIntervalMs / 1000), probeTimeoutSeconds: String(chain.probeTimeoutMs / 1000), switchThresholdMs: String(chain.switchThresholdMs), hops: hops.length ? hops : [{ nodeIds: [] }, { nodeIds: [] }] });
+    setForm({
+      id: chain.id,
+      name: chain.name,
+      inNodeId: chain.inNodeId,
+      inPort: String(chain.inPort),
+      remoteAddr: chainTargets(chain).join("\n"),
+      strategy: normalizedStrategy(chain.strategy),
+      protocol: chain.protocol || "tls",
+      probeMode: chain.probeMode ?? "tcp",
+      udpEchoPort: chain.udpEchoPort && chain.udpEchoPort !== UDP_ECHO_PORT ? String(chain.udpEchoPort) : "",
+      probeIntervalSeconds: String(chain.probeIntervalMs / 1000),
+      probeTimeoutSeconds: String(chain.probeTimeoutMs / 1000),
+      switchThresholdMs: String(chain.switchThresholdMs),
+      hops: hops.length ? hops : [{ nodeIds: [] }, { nodeIds: [] }],
+    });
     setOpen(true);
   };
   const submit = async () => {
@@ -345,19 +469,30 @@ export default function ForwardChainPage() {
     const threshold = Number(form.switchThresholdMs);
     const inPort = form.inPort.trim() ? Number(form.inPort) : null;
     if (inPort !== null && (!Number.isInteger(inPort) || inPort < 1 || inPort > 65535)) { toast.error("入口监听端口必须为1到65535之间的整数，或留空自动分配"); return; }
-    if (!form.name.trim() || !form.inNodeId || !form.targetHost.trim() || !form.targetPort || form.hops.length < 1 || form.hops.some(h => h.nodeIds.length === 0)) { toast.error("请完整填写入口、目标和每一跳的候选节点"); return; }
+    const rawTargets = parseTargetLines(form.remoteAddr);
+    if (!form.name.trim() || !form.inNodeId || rawTargets.length === 0 || form.hops.length < 1 || form.hops.some(h => h.nodeIds.length === 0)) { toast.error("请完整填写入口、目标和每一跳的候选节点"); return; }
+    if (rawTargets.length > MAX_CHAIN_TARGETS) { toast.error(`每条转发链最多允许 ${MAX_CHAIN_TARGETS} 个目标地址`); return; }
+    const normalizedTargets: string[] = [];
+    for (let i = 0; i < rawTargets.length; i++) {
+      if (!validTarget(rawTargets[i])) { toast.error(`第 ${i + 1} 行目标地址格式错误，请使用 IP:端口、域名:端口 或 [IPv6]:端口`); return; }
+      normalizedTargets.push(normalizeTarget(rawTargets[i]));
+    }
+    if (new Set(normalizedTargets.map(targetKey)).size !== normalizedTargets.length) { toast.error("目标地址列表中不能包含重复的目标地址"); return; }
     const seen = new Set([form.inNodeId]);
     for (const hop of form.hops) for (const id of hop.nodeIds) {
       if (seen.has(id)) { toast.error("入口和各跳候选服务器不能重复，请重新选择"); return; }
       seen.add(id);
     }
-    const targetPort = Number(form.targetPort);
-    if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) { toast.error("目标端口必须为1到65535之间的整数"); return; }
+    const { host: targetHost, port: targetPort } = splitTargetHostPort(normalizedTargets[0]);
     if (![intervalMs, timeoutMs, threshold].every(Number.isInteger) || intervalMs < MIN_PROBE_INTERVAL_SECONDS * 1000 || intervalMs > 3600000 || timeoutMs < 1000 || timeoutMs > 5000 || threshold < 1 || threshold > timeoutMs) { toast.error("探测间隔、超时时间或切换阈值超出允许范围"); return; }
     const parsedEchoPort = parseUdpEchoPort(form.udpEchoPort);
-    if (form.protocol === "udp" && form.probeMode === "udp_echo" && !parsedEchoPort.valid) { toast.error("UDP 回显端口必须为1到65535之间的整数"); return; }
+    if (supportsUdpProbe(form.protocol) && form.probeMode === "udp_echo" && !parsedEchoPort.valid) { toast.error("UDP 回显端口必须为1到65535之间的整数"); return; }
+    const effectiveProbeMode = supportsUdpProbe(form.protocol) ? form.probeMode : "tcp";
+    const strategy: LoadStrategy = normalizedTargets.length > 1
+      ? (effectiveProbeMode === "udp_stun" && form.strategy === "latency" ? "fifo" : form.strategy)
+      : "fifo";
     setSaving(true);
-    const data = { id: form.id, name: form.name.trim(), inNodeId: form.inNodeId, inPort, targetHost: form.targetHost.trim(), targetPort, protocol: form.protocol, probeMode: form.probeMode, udpEchoPort: parsedEchoPort.port, probeIntervalMs: intervalMs, probeTimeoutMs: timeoutMs, switchThresholdMs: threshold, hops: form.hops };
+    const data = { id: form.id, name: form.name.trim(), inNodeId: form.inNodeId, inPort, targetHost, targetPort, remoteAddr: normalizedTargets.join(","), strategy, protocol: form.protocol, probeMode: effectiveProbeMode, udpEchoPort: parsedEchoPort.port, probeIntervalMs: intervalMs, probeTimeoutMs: timeoutMs, switchThresholdMs: threshold, hops: form.hops };
     const result = form.id ? await updateForwardChain(data) : await createForwardChain(data);
     setSaving(false);
     if (result.code === 0) { toast.success(form.id ? "转发链已更新" : "转发链已创建"); setOpen(false); await reload(); } else if (result.code === 202) { toast.success(result.msg); setOpen(false); await reload(); } else toast.error(result.msg || "保存失败");
@@ -387,12 +522,17 @@ export default function ForwardChainPage() {
     return nodes.filter(n => !unavailable.has(n.id) && (n.status === 1 || form.hops[index].nodeIds.includes(n.id)));
   };
   const nodesById = new Map(nodes.map(node => [node.id, node]));
+  const formTargets = parseTargetLines(form.remoteAddr);
+  const hasMultipleTargets = formTargets.length > 1;
+  const effectiveProbeMode: ProbeMode = supportsUdpProbe(form.protocol) ? form.probeMode : "tcp";
+  const disableLatencyStrategy = effectiveProbeMode === "udp_stun";
   const viewLabel = viewMode === "grouped" ? "切换到直接显示" : "切换到分类显示";
   const renderGrid = (items: ChainItem[]) => (
     <SortableContext items={items.map(chain => chain.id)} strategy={rectSortingStrategy}>
       <div className="grid items-start gap-4 md:grid-cols-2 2xl:grid-cols-3">
         {items.map(chain => <ChainCard key={chain.id} chain={chain} entryNode={nodesById.get(chain.inNodeId)}
           sortDisabled={savingOrder || items.length < 2} requestingProbe={requestingProbes.has(chain.id)}
+          onShowTargets={(title, targets) => setTargetModal({ title, targets })}
           onEdit={() => edit(chain)} onProbe={() => void probe(chain)} onToggle={() => void toggle(chain)}
           onDelete={() => void remove(chain)} />)}
       </div>
@@ -401,7 +541,7 @@ export default function ForwardChainPage() {
 
   return <div className="min-w-0 p-3 sm:p-4 md:p-6 space-y-5">
     <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-      <div className="min-w-0"><h1 className="text-2xl font-bold">转发链</h1><p className="text-small text-default-500 mt-1">探测每条完整路径的延迟，为新连接选择更快的路径。</p></div>
+      <div className="min-w-0"><h1 className="text-2xl font-bold">转发链</h1><p className="text-small text-default-500 mt-1">按目标策略探测候选路径，为新连接选路。</p></div>
       <div className="flex shrink-0 items-center gap-2">
         <Button variant="flat" isIconOnly title={viewLabel} aria-label={viewLabel} onPress={toggleViewMode}>
           <svg aria-hidden="true" className="h-4 w-4" fill="currentColor" viewBox="0 0 20 20">
@@ -482,12 +622,45 @@ export default function ForwardChainPage() {
           <Input type="number" label="入口监听端口" placeholder="留空自动分配" description={form.inNodeId ? `允许范围：${nodes.find(n => n.id === form.inNodeId)?.portSta}–${nodes.find(n => n.id === form.inNodeId)?.portEnd}；留空自动分配，编辑时保留原入口端口` : "留空自动分配"} min={1} max={65535} value={form.inPort} onChange={e => setForm(f => ({ ...f, inPort: e.target.value }))} />
           <Select label="节点间链路协议" selectedKeys={[form.protocol]} onSelectionChange={keys => {
             const protocol = String(Array.from(keys)[0] || "tls");
-            setForm(f => ({ ...f, protocol, probeMode: protocol === "udp" ? f.probeMode : "tcp" }));
+            const nextProbeMode: ProbeMode = supportsUdpProbe(protocol) ? form.probeMode : "tcp";
+            setForm(f => ({
+              ...f,
+              protocol,
+              probeMode: nextProbeMode,
+              strategy: nextProbeMode === "udp_stun" && f.strategy === "latency" ? "fifo" : f.strategy,
+            }));
           }}>{linkProtocols.map(p => <SelectItem key={p.key} textValue={p.label}>{p.label}</SelectItem>)}</Select>
-          <Input label="目标地址" value={form.targetHost} onChange={e => setForm(f => ({ ...f, targetHost: e.target.value }))} isRequired />
-          <Input type="number" label="目标端口" min={1} max={65535} value={form.targetPort} onChange={e => setForm(f => ({ ...f, targetPort: e.target.value }))} isRequired />
         </div>
         <p className="text-small text-default-500">{linkDescription(form.protocol)}</p>
+        {supportsUdpProbe(form.protocol) && (
+          <>
+            <Select label="选路探测方式" selectedKeys={[form.probeMode]}
+              description={form.probeMode === "udp_echo"
+                ? `测量每条候选路径到目标服务器 ${parseUdpEchoPort(form.udpEchoPort).effectivePort}/UDP 的往返延迟。`
+                : form.probeMode === "udp_stun" ? `测量每条候选路径到 ${stunTarget} 的 UDP 往返延迟。`
+                  : form.protocol === "quic" ? "通过当前 QUIC 路径测量到业务目标的 TCP 建连耗时。" : "通过配套 TCP 链路测量到业务目标的建连耗时。"}
+              onSelectionChange={keys => {
+                const mode = Array.from(keys)[0];
+                if (mode === "tcp" || mode === "udp_stun" || mode === "udp_echo") {
+                  setForm(f => ({
+                    ...f,
+                    probeMode: mode,
+                    strategy: mode === "udp_stun" && f.strategy === "latency" ? "fifo" : f.strategy,
+                  }));
+                }
+              }}>
+              <SelectItem key="tcp">TCP 建连延迟</SelectItem>
+              <SelectItem key="udp_stun">UDP STUN 到 Google</SelectItem>
+              <SelectItem key="udp_echo">UDP 回显</SelectItem>
+            </Select>
+            {form.probeMode === "udp_echo" && (
+              <UdpEchoInstall
+                portValue={form.udpEchoPort}
+                onPortChange={(value) => setForm(f => ({ ...f, udpEchoPort: value }))}
+              />
+            )}
+          </>
+        )}
         <div className="min-w-0 rounded-xl border border-default-200 p-3 sm:p-4 space-y-3"><div className="flex justify-between items-center gap-2"><h3 className="font-semibold">跳点与候选服务器</h3><Button size="sm" className="shrink-0" variant="flat" onPress={() => setForm(f => ({ ...f, hops: [...f.hops, { nodeIds: [] }] }))}>添加一跳</Button></div>
           {form.hops.map((hop, i) => <div key={i} className="flex flex-col sm:flex-row gap-1 sm:gap-2 sm:items-end">
             <Select
@@ -509,34 +682,69 @@ export default function ForwardChainPage() {
           </div>)}
           <p className="text-tiny text-default-500">同一条链中，入口和各跳候选服务器不能重复。系统会探测所有候选组合；路径数量较多时会限制同时探测数。</p>
         </div>
-        {form.protocol === "udp" && (
-          <>
-            <Select label="选路探测方式" selectedKeys={[form.probeMode]}
-              description={form.probeMode === "udp_echo"
-                ? `测量每条候选路径到目标服务器 ${parseUdpEchoPort(form.udpEchoPort).effectivePort}/UDP 的往返延迟。`
-                : form.probeMode === "udp_stun" ? `测量每条候选路径到 ${stunTarget} 的 UDP 往返延迟。`
-                  : "通过配套 TCP 链路测量到业务目标的建连耗时。"}
+        <div className="grid gap-3">
+          <Textarea
+            label="目标地址"
+            placeholder={"请输入目标地址，每行一个（最多 4 个）\n例如:\n192.168.1.100:8080\nexample.com:3000"}
+            description="每行填写一个 IP:端口、域名:端口 或 [IPv6]:端口，最多 4 个。"
+            value={form.remoteAddr}
+            onChange={e => setForm(f => ({ ...f, remoteAddr: e.target.value }))}
+            minRows={2}
+            maxRows={6}
+            classNames={{ input: "font-mono text-sm" }}
+            isRequired
+          />
+          {hasMultipleTargets && (
+            <Select
+              label="目标负载策略"
+              selectedKeys={[disableLatencyStrategy && form.strategy === "latency" ? "fifo" : form.strategy]}
+              disabledKeys={disableLatencyStrategy ? ["latency"] : []}
+              description={disableLatencyStrategy
+                ? "UDP STUN 按到 STUN 服务的往返延迟选路，无法衡量业务目标覆盖率。出口支持主备、轮询和随机；最低延迟策略需要 TCP 建连或 UDP 回显。"
+                : form.strategy === "round" || form.strategy === "rand"
+                  ? "每轮所有路径都探测全部目标（UDP 回显按主机去重）。优先选可达数多的路径；数目相同时，比较共同可达目标的平均延迟并应用切换阈值。出口按所选策略分配连接。"
+                  : form.strategy === "latency"
+                    ? "每轮比较全部路径与全部目标，选择实测延迟最低的组合。当前组合失效时直接切换；仍可用时，改善超过切换阈值才切换。"
+                    : "优先探测第一个目标，所有路径均失败才按顺序换下一个，直至找到可用目标或试完整个列表。UDP 回显按不同主机计数。出口按目标顺序主备切换。"}
               onSelectionChange={keys => {
-                const mode = Array.from(keys)[0];
-                if (mode === "tcp" || mode === "udp_stun" || mode === "udp_echo") setForm(f => ({ ...f, probeMode: mode }));
-              }}>
-              <SelectItem key="tcp">TCP 建连延迟</SelectItem>
-              <SelectItem key="udp_stun">UDP STUN 到 Google</SelectItem>
-              <SelectItem key="udp_echo">UDP 回显</SelectItem>
+                const selected = Array.from(keys)[0] as LoadStrategy | undefined;
+                if (selected) setForm(f => ({ ...f, strategy: selected }));
+              }}
+            >
+              {strategyOptions.map(option => <SelectItem key={option.key} textValue={option.label}>{option.label}</SelectItem>)}
             </Select>
-            {form.probeMode === "udp_echo" && (
-              <UdpEchoInstall
-                portValue={form.udpEchoPort}
-                onPortChange={(value) => setForm(f => ({ ...f, udpEchoPort: value }))}
-              />
-            )}
-          </>
-        )}
+          )}
+        </div>
         <div className="grid md:grid-cols-3 gap-3"><Input type="number" label="探测间隔（秒）" min={MIN_PROBE_INTERVAL_SECONDS} max={3600} value={form.probeIntervalSeconds} onChange={e => setForm(f => ({ ...f, probeIntervalSeconds: e.target.value }))} />
           <Input type="number" label="单次探测超时（秒）" min={1} max={5} step={0.1} value={form.probeTimeoutSeconds} onChange={e => setForm(f => ({ ...f, probeTimeoutSeconds: e.target.value }))} />
           <Input type="number" label="切换阈值（毫秒）" min={1} max={Math.round(Number(form.probeTimeoutSeconds) * 1000)} value={form.switchThresholdMs} onChange={e => setForm(f => ({ ...f, switchThresholdMs: e.target.value }))} />
         </div>
       </ModalBody><ModalFooter><Button variant="light" onPress={() => setOpen(false)}>取消</Button><Button color="primary" onPress={() => void submit()} isLoading={saving}>{form.id ? "保存修改" : "创建转发链"}</Button></ModalFooter></ModalContent>
+    </Modal>
+    <Modal isOpen={!!targetModal} onClose={() => setTargetModal(null)} size="lg" scrollBehavior="inside" placement="center">
+      <ModalContent>
+        <ModalHeader className="flex flex-col gap-1">
+          <span>{targetModal?.title}</span>
+          <span className="text-xs font-normal text-default-500">共 {targetModal?.targets.length ?? 0} 个目标地址</span>
+        </ModalHeader>
+        <ModalBody className="space-y-2 pb-4">
+          {targetModal?.targets.map((addr, index) => (
+            <div key={`${addr}-${index}`} className="flex items-center justify-between gap-2 rounded-lg border border-divider bg-default-50 px-3 py-2 dark:bg-default-100/50">
+              <span className="min-w-0 break-all font-mono text-sm">{addr}</span>
+              <Button size="sm" variant="flat" className="shrink-0" onPress={() => {
+                void writeClipboard(addr).then(() => toast.success("已复制地址")).catch(() => toast.error("复制失败"));
+              }}>复制</Button>
+            </div>
+          ))}
+        </ModalBody>
+        <ModalFooter>
+          <Button variant="flat" onPress={() => {
+            if (!targetModal) return;
+            void writeClipboard(targetModal.targets.join("\n")).then(() => toast.success("已复制全部地址")).catch(() => toast.error("复制失败"));
+          }}>复制全部</Button>
+          <Button variant="light" onPress={() => setTargetModal(null)}>关闭</Button>
+        </ModalFooter>
+      </ModalContent>
     </Modal>
   </div>;
 }

@@ -69,6 +69,37 @@ class ForwardChainProbeExecutorTest {
     }
 
     @Test
+    void manualResultRemainsUntilTheSameChainsNextAutomaticCycleFinishes() throws Exception {
+        try (ForwardChainProbeExecutor executor = new ForwardChainProbeExecutor(1, 1, 4)) {
+            CountDownLatch otherStarted = new CountDownLatch(1), releaseOther = new CountDownLatch(1);
+            CountDownLatch autoStarted = new CountDownLatch(1), releaseAuto = new CountDownLatch(1);
+            CountDownLatch nextStarted = new CountDownLatch(1);
+            try {
+                executor.submitManual(1L, () -> KEPT);
+                assertTrue(executor.submitIfIdle(2L, () -> {
+                    otherStarted.countDown(); await(releaseOther); return KEPT;
+                }));
+                await(otherStarted);
+                assertEquals(KEPT, executor.manualStatusSnapshot().get(1L));
+                assertTrue(executor.submitIfIdle(1L, () -> {
+                    autoStarted.countDown(); await(releaseAuto); return KEPT;
+                }));
+                assertEquals(KEPT, executor.manualStatusSnapshot().get(1L));
+                releaseOther.countDown();
+                await(autoStarted);
+                assertEquals(KEPT, executor.manualStatusSnapshot().get(1L));
+                assertTrue(executor.submitIfIdle(2L, () -> { nextStarted.countDown(); return KEPT; }));
+                releaseAuto.countDown();
+                await(nextStarted);
+                assertFalse(executor.manualStatusSnapshot().containsKey(1L));
+            } finally {
+                releaseOther.countDown();
+                releaseAuto.countDown();
+            }
+        }
+    }
+
+    @Test
     void oldestAutomaticRoundStartsAfterTwoManualRounds() throws Exception {
         try (ForwardChainProbeExecutor executor = new ForwardChainProbeExecutor(1, 2, 8)) {
             CountDownLatch started = new CountDownLatch(1), release = new CountDownLatch(1);

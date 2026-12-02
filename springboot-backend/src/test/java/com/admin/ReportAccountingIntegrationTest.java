@@ -91,6 +91,30 @@ class ReportAccountingIntegrationTest {
         return session;
     }
 
+    @Test
+    void lastBusinessTargetBelongsToTheReportingExitSession() throws Exception {
+        var exit = modernPeer(7802, new ArrayList<>());
+        String endpoint = "fcx_91_7802";
+        var crypto = com.admin.common.utils.AESCrypto.create((String) exit.getAttributes().get("nodeSecret"));
+        java.util.function.BiConsumer<WebSocketSession, String> report = (session, address) -> {
+            var changes = JSONObject.of("chainBusinessTargets", Map.of(endpoint, address));
+            var envelope = JSONObject.of("encrypted", true, "data", crypto.encrypt(changes.toJSONString()));
+            sockets.handleTextMessage(session, new TextMessage(envelope.toJSONString()));
+        };
+        report.accept(exit, "first.example:80");
+        assertEquals("first.example:80", WebSocketServer.lastBusinessTarget(7802, endpoint));
+        assertNull(WebSocketServer.lastBusinessTarget(7801, endpoint));
+        report.accept(exit, "fourth.example:443");
+        assertEquals("fourth.example:443", WebSocketServer.lastBusinessTarget(7802, endpoint));
+        report.accept(exit, "");
+        assertNull(WebSocketServer.lastBusinessTarget(7802, endpoint));
+        var replacement = modernPeer(7802, new ArrayList<>());
+        report.accept(exit, "stale.example:80");
+        assertNull(WebSocketServer.lastBusinessTarget(7802, endpoint));
+        report.accept(replacement, "current.example:80");
+        assertEquals("current.example:80", WebSocketServer.lastBusinessTarget(7802, endpoint));
+    }
+
     WebSocketSession modernPeer(long id, List<JSONObject> commands) throws Exception {
         WebSocketSession socket=peer(id,commands);
         socket.getAttributes().put("pausedIngress",true);
@@ -554,7 +578,7 @@ class ReportAccountingIntegrationTest {
         var created=adminGrant("forward-chain/create",form,admin);
         assertEquals(0,created.getIntValue("code"),created.getString("msg"));
         long id=created.getJSONObject("data").getLongValue("id");
-        form.put("id",id);form.put("name","discarded-candidate");
+        form.put("id",id);form.put("name","discarded-candidate");form.put("targetPort",19351);
         rejectCommand=cmd->"AddService".equals(cmd.getString("type"));
         assertEquals(202,action("forward-chain/update",form,admin)); svc.reconcileChains();
         assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM chain_cleanup WHERE chain_id=?",Integer.class,id));
@@ -1295,6 +1319,43 @@ class ReportAccountingIntegrationTest {
                 "hops",List.of(Map.of("nodeIds",List.of(7802)))));
     }
 
+    @Test
+    void oldFormCannotTruncateTargetsAndAbsoluteDnsSurvivesRename() throws Exception {
+        var frames = new java.util.concurrent.CopyOnWriteArrayList<JSONObject>();
+        modernPeer(7801, frames);
+        modernPeer(7802, frames).getAttributes().put("chainMultiTarget", true);
+        var form = reviewChainForm("old-form");
+        form.put("remoteAddr", "backend.example.:443,other.example.:443");
+        form.put("strategy", "round");
+        var admin = users.getById(1);
+        var created = adminGrant("forward-chain/create", form, admin);
+        assertEquals(0, created.getIntValue("code"), created.toString());
+        long id = created.getJSONObject("data").getLongValue("id");
+        form.put("id", id);
+        form.put("name", "renamed");
+        form.remove("remoteAddr");
+        form.remove("strategy");
+        frames.clear();
+        assertNotEquals(0, action("forward-chain/update", form, admin));
+        assertTrue(frames.isEmpty());
+        assertEquals("backend.example.:443,other.example.:443", db.queryForObject(
+                "SELECT remote_addr FROM forward_chain WHERE id=?", String.class, id));
+        assertEquals("round", db.queryForObject("SELECT strategy FROM forward_chain WHERE id=?", String.class, id));
+        assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM chain_cleanup WHERE chain_id=?", Integer.class, id));
+        form.put("remoteAddr", "backend.example.:443");
+        assertEquals(0, action("forward-chain/update", form, admin));
+        assertTrue(frames.stream().filter(f -> "AddService".equals(f.getString("type")))
+                .anyMatch(f -> f.toJSONString().contains("backend.example.:443")));
+        frames.clear();
+        form.remove("remoteAddr");
+        form.put("targetHost", "backend.example.");
+        form.put("targetPort", 443);
+        form.put("name", "absolute-renamed");
+        assertEquals(0, action("forward-chain/update", form, admin));
+        assertEquals("backend.example.:443", db.queryForObject("SELECT remote_addr FROM forward_chain WHERE id=?", String.class, id));
+        assertTrue(frames.isEmpty());
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings={"tls","udp","quic"})
     void pausedIngressIsCreatedPausedEvenDuringRollback(String protocol) throws Exception {
@@ -1444,5 +1505,93 @@ class ReportAccountingIntegrationTest {
         assertFalse(new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(account).has("pwd"));
         assertFalse(com.alibaba.fastjson2.JSON.toJSONString(account).contains("fixture-only"));
         assertFalse(com.alibaba.fastjson2.JSON.parseObject(com.alibaba.fastjson2.JSON.toJSONString(account)).containsKey("pwd"));
+    }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"bracketed", "aliases"})
+    void legacyRenamePreservesRowAndListeners(String scenario) throws Exception {
+        var frames = new java.util.concurrent.CopyOnWriteArrayList<JSONObject>();
+        modernPeer(7801, frames);
+        modernPeer(7802, frames).getAttributes().put("chainMultiTarget", true);
+        var form = reviewChainForm("before-rename");
+        var admin = users.getById(1);
+        boolean aliases = "aliases".equals(scenario);
+        String first = aliases ? "[::ffff:192.0.2.41]:7070" : "[2001:db8::41]:7070";
+        form.put("remoteAddr", first);
+        var created = adminGrant("forward-chain/create", form, admin);
+        assertEquals(0, created.getIntValue("code"), created.toString());
+        long id = created.getJSONObject("data").getLongValue("id");
+        if (aliases) {
+            db.update("UPDATE forward_chain SET remote_addr=?,strategy='round' WHERE id=?", first + ",192.0.2.41:07070", id);
+        } else {
+            db.update("UPDATE forward_chain SET target_host='[2001:db8::41]' WHERE id=?", id);
+        }
+        var paths = com.alibaba.fastjson2.JSONArray.parseArray(db.queryForObject(
+                "SELECT paths_json FROM forward_chain WHERE id=?", String.class, id));
+        paths.getJSONObject(0).put("activeTarget", first);
+        paths.getJSONObject(0).put("pathPending", true);
+        db.update("UPDATE forward_chain SET paths_json=? WHERE id=?", paths.toJSONString(), id);
+        sqlSession.clearCache();
+        var before = db.queryForMap("SELECT * FROM forward_chain WHERE id=?", id);
+
+        form.put("id", id);
+        form.put("name", "after-rename");
+        frames.clear();
+        assertEquals(0, action("forward-chain/update", form, admin));
+        assertTrue(frames.isEmpty(), () -> "Unexpected node operations: " + frames.size());
+        before.put("name", "after-rename");
+        assertEquals(before, db.queryForMap("SELECT * FROM forward_chain WHERE id=?", id));
+
+        db.update("INSERT INTO chain_cleanup(chain_id,kind,resources) VALUES(?, 'edit', '[]')", id);
+        sqlSession.clearCache();
+        form.put("name", "blocked-rename");
+        assertEquals(202, action("forward-chain/update", form, admin));
+        assertTrue(frames.isEmpty());
+        assertEquals(before, db.queryForMap("SELECT * FROM forward_chain WHERE id=?", id));
+        db.update("DELETE FROM chain_cleanup WHERE chain_id=?", id);
+        sqlSession.clearCache();
+
+        String second = "192.0.2.42:7070";
+        for (String targets : List.of(first + "," + second, second + "," + first,
+                "192.0.2.42:7071," + first, "192.0.2.43:7071," + first)) {
+            frames.clear();
+            form.put("remoteAddr", targets);
+            form.put("strategy", "round");
+            assertEquals(0, action("forward-chain/update", form, admin));
+            assertTrue(frames.stream().anyMatch(cmd -> "DeleteService".equals(cmd.getString("type"))));
+            assertTrue(frames.stream().anyMatch(cmd -> "AddService".equals(cmd.getString("type"))));
+            assertEquals(targets, db.queryForObject("SELECT remote_addr FROM forward_chain WHERE id=?", String.class, id));
+        }
+    }
+
+    @Test
+    void renamePreservesConfirmedTargetAndPendingState() throws Exception {
+        var frames = new java.util.concurrent.CopyOnWriteArrayList<JSONObject>();
+        modernPeer(7801, frames);
+        modernPeer(7802, frames).getAttributes().put("chainMultiTarget",true);
+        var form=reviewChainForm("review-before");
+        String first="alpha.example.:443", previous="beta.example.:443";
+        form.put("remoteAddr",first+","+previous);
+        form.put("strategy","latency");
+        var admin=users.getById(1);
+        var created=adminGrant("forward-chain/create",form,admin);
+        assertEquals(0,created.getIntValue("code"),created.toString());
+        long id=created.getJSONObject("data").getLongValue("id");
+        var paths=com.alibaba.fastjson2.JSONArray.parseArray(db.queryForObject("SELECT paths_json FROM forward_chain WHERE id=?",String.class,id));
+        paths.getJSONObject(0).put("activeTarget",previous);
+        paths.getJSONObject(0).put("pairPending",true);
+        db.update("UPDATE forward_chain SET paths_json=? WHERE id=?",paths.toJSONString(),id);
+        sqlSession.clearCache();
+        frames.clear();
+        form.put("id",id);
+        form.put("name","review-after");
+        assertEquals(0,action("forward-chain/update",form,admin));
+        assertTrue(frames.isEmpty());
+        assertEquals(paths.toJSONString(),db.queryForObject("SELECT paths_json FROM forward_chain WHERE id=?",String.class,id));
+        assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM chain_cleanup WHERE chain_id=?",Integer.class,id));
+        assertEquals("review-after",db.queryForObject("SELECT name FROM forward_chain WHERE id=?",String.class,id));
+        form.put("remoteAddr",previous);
+        assertEquals(0,action("forward-chain/update",form,admin));
+        assertTrue(frames.stream().anyMatch(frame -> "AddService".equals(frame.getString("type"))));
+        assertEquals(previous,db.queryForObject("SELECT remote_addr FROM forward_chain WHERE id=?",String.class,id));
     }
 }

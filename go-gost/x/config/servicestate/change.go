@@ -19,6 +19,8 @@ var serviceMu sync.Mutex
 
 var managedName = regexp.MustCompile(`^[0-9]+_[0-9]+_[0-9]+_(tcp|udp|tls)$`)
 
+var chainIngressName = regexp.MustCompile(`^fc_[0-9]+_(tcp|udp)$`)
+
 func IsManaged(name string) bool { return managedName.MatchString(name) }
 
 // ValidateLimiter enforces the panel contract without changing generic GOST configurations.
@@ -37,6 +39,31 @@ func equalConfig(a, b *config.ServiceConfig) bool {
 	}
 	y, err := json.Marshal(b)
 	return err == nil && bytes.Equal(x, y)
+}
+
+// Only panel-managed chain exits with one unqualified priority pin can change
+// their active target in place. Compare everything else before skipping a rebind.
+func withoutTargetPin(cfg *config.ServiceConfig) (*config.ServiceConfig, string) {
+	if cfg == nil || !strings.HasPrefix(cfg.Name, "fcx_") || cfg.Forwarder == nil ||
+		cfg.Forwarder.Name != "" || cfg.Forwarder.Hop != "" || cfg.Forwarder.TargetHealth != nil {
+		return nil, ""
+	}
+	clone := config.CloneService(cfg)
+	var addr string
+	for _, node := range clone.Forwarder.Nodes {
+		if node == nil || node.Addr == "" {
+			return nil, ""
+		}
+		if node.Matcher == nil {
+			continue
+		}
+		if addr != "" || node.Matcher.Rule != "" || node.Matcher.Priority != 1 {
+			return nil, ""
+		}
+		addr = node.Addr
+		node.Matcher = nil
+	}
+	return clone, addr
 }
 
 var (
@@ -177,7 +204,7 @@ func changeLocked(op string, configs []config.ServiceConfig, names []string, per
 			if old.Metadata["paused"] == true {
 				return fmt.Errorf("%w: %s is paused", ErrInvalid, name)
 			}
-			if IsManaged(name) && running && equalConfig(old, next) {
+			if (IsManaged(name) || chainIngressName.MatchString(name)) && running && equalConfig(old, next) {
 				continue
 			}
 		case "pause", "resume":
@@ -215,9 +242,15 @@ func changeLocked(op string, configs []config.ServiceConfig, names []string, per
 		}
 		return nil
 	}
+	previousPins := make(map[string]string)
 	rollback := func(applied []serviceChange, cause error) error {
 		for i := len(applied) - 1; i >= 0; i-- {
 			c := applied[i]
+			if addr, ok := previousPins[c.name]; ok {
+				if setter, ok := registry.ServiceRegistry().Get(c.name).(interface{ SetPreferredTarget(string) bool }); ok && setter.SetPreferredTarget(addr) {
+					continue
+				}
+			}
 			registry.ServiceRegistry().Unregister(c.name)
 			if c.running && c.old != nil {
 				err := startConfigured(c.old, connections[c.name])
@@ -237,6 +270,16 @@ func changeLocked(op string, configs []config.ServiceConfig, names []string, per
 	var paused []*xservice.TCPConnections
 	for i, c := range changes {
 		if c.running {
+			if op == "update" && strings.HasPrefix(c.name, "fcx_") {
+				a, oldAddr := withoutTargetPin(c.old)
+				b, nextAddr := withoutTargetPin(c.next)
+				if oldAddr != "" && nextAddr != "" && equalConfig(a, b) {
+					if setter, ok := registry.ServiceRegistry().Get(c.name).(interface{ SetPreferredTarget(string) bool }); ok && setter.SetPreferredTarget(nextAddr) {
+						previousPins[c.name] = oldAddr
+						continue
+					}
+				}
+			}
 			connections[c.name] = pool(c.name)
 			if c.next == nil || c.next.Metadata["paused"] == true {
 				if old := connections[c.name]; old != nil {

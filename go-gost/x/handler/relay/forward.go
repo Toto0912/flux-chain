@@ -82,6 +82,7 @@ func (h *relayHandler) handleForward(ctx context.Context, conn net.Conn, network
 
 		return err
 	}
+	h.BusinessTarget.Record(target.Addr)
 	defer cc.Close()
 	if marker := target.Marker(); marker != nil && !activeHealth {
 		marker.Reset()

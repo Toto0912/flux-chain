@@ -380,18 +380,95 @@ public class GostUtil {
         return WebSocketServer.send_msg(nodeId, data, "AddChains");
     }
 
+    public static final String CHAIN_SENTINEL_TARGET = "0.0.0.0:0";
+
+    public static JSONObject buildChainTargetHealth(String protocol, String probeMode, Integer udpEchoPort,
+                                                    int probeIntervalMs, int probeTimeoutMs, int switchThresholdMs,
+                                                    boolean relayService, String udpEchoKey) {
+        int intervalSeconds = Math.max(5, Math.min(3600, Math.round(probeIntervalMs / 1000.0f)));
+        int timeoutSeconds = Math.max(1, Math.min(5, (probeTimeoutMs + 999) / 1000));
+        if (relayService) {
+            if (("udp".equals(protocol) || "quic".equals(protocol)) && !"tcp".equals(probeMode)) {
+                return null;
+            }
+            JSONObject health = new JSONObject();
+            health.put("tcp", true);
+            health.put("udpMode", "off");
+            health.put("intervalSeconds", intervalSeconds);
+            health.put("timeoutSeconds", timeoutSeconds);
+            health.put("timeoutMs", probeTimeoutMs);
+            health.put("switchThresholdMs", switchThresholdMs);
+            return health;
+        }
+        if (!"udp".equals(protocol) || !"udp_echo".equals(probeMode)) {
+            return null;
+        }
+        JSONObject health = new JSONObject();
+        health.put("tcp", false);
+        health.put("udpMode", "echo_fixed");
+        health.put("udpEchoPort", udpEchoPort != null ? udpEchoPort : 19302);
+        if (StringUtils.isNotBlank(udpEchoKey)) {
+            health.put("udpEchoKey", udpEchoKey);
+        }
+        health.put("intervalSeconds", intervalSeconds);
+        health.put("timeoutSeconds", timeoutSeconds);
+        health.put("timeoutMs", probeTimeoutMs);
+        health.put("switchThresholdMs", switchThresholdMs);
+        return health;
+    }
+
+    public static JSONObject buildChainForwarder(List<String> targets, String strategy, JSONObject targetHealth) {
+        if ("latency".equals(strategy)) return pinnedForwarder(targets, targets.get(0));
+        return forwarderConfig(targets, strategy, targetHealth, null);
+    }
+
+    private static JSONObject forwarderConfig(List<String> targets, String strategy, JSONObject targetHealth, String preferred) {
+        JSONObject forwarder = new JSONObject();
+        JSONArray nodes = new JSONArray();
+        int index = 1;
+        for (String target : targets) {
+            JSONObject node = new JSONObject();
+            node.put("name", "node_" + index++);
+            node.put("addr", target);
+            if (target.equals(preferred)) node.put("matcher", java.util.Map.of("priority", 1));
+            nodes.add(node);
+        }
+        forwarder.put("nodes", nodes);
+
+        String resolvedStrategy = (strategy == null || strategy.isBlank()) ? "fifo" : strategy;
+        JSONObject selector = new JSONObject();
+        selector.put("strategy", resolvedStrategy);
+        selector.put("maxFails", 1);
+        selector.put("failTimeout", "600s");
+        forwarder.put("selector", selector);
+        if (targetHealth != null) {
+            forwarder.put("targetHealth", targetHealth);
+        }
+        return forwarder;
+    }
+
     public static GostDto AddChainEndpoint(Long nodeId, String name, Integer port, String protocol, String autherName) {
+        return AddChainEndpoint(nodeId, name, port, protocol, autherName, null, false);
+    }
+
+    public static GostDto AddChainEndpoint(Long nodeId, String name, Integer port, String protocol, String autherName,
+                                           JSONObject exitForwarder, boolean directProbe) {
         JSONObject service = new JSONObject();
         service.put("name", name);
         service.put("addr", ":" + port);
         JSONObject handler = new JSONObject();
         handler.put("type", "relay");
         handler.put("auther", autherName);
-        handler.put("metadata", chainRelayConnectorMetadata());
+        JSONObject metadata = chainRelayConnectorMetadata();
+        if (directProbe) metadata.put("directProbe", true);
+        handler.put("metadata", metadata);
         service.put("handler", handler);
         JSONObject listener = new JSONObject();
         listener.put("type", protocol);
         service.put("listener", listener);
+        if (exitForwarder != null) {
+            service.put("forwarder", exitForwarder);
+        }
         return WebSocketServer.send_msg(nodeId, new JSONArray(java.util.Collections.singletonList(service)), "AddService");
     }
 
@@ -403,6 +480,28 @@ public class GostUtil {
     public static GostDto AddChainStageEndpoint(Long nodeId, String name, Integer port, String protocol,
                                                 String autherName, String targetHost, Integer targetPort,
                                                 String chainName) {
+        JSONObject target = new JSONObject();
+        target.put("addr", formatChainTarget(targetHost, targetPort));
+        JSONObject forwarder = new JSONObject();
+        forwarder.put("nodes", new JSONArray(java.util.Collections.singletonList(target)));
+        return AddChainStageEndpoint(nodeId, name, port, protocol, autherName, forwarder, chainName, false);
+    }
+
+    public static GostDto AddChainStageEndpoint(Long nodeId, String name, Integer port, String protocol,
+                                                String autherName, JSONObject forwarder,
+                                                String chainName, boolean directProbe) {
+        return AddChainStageEndpoint(nodeId, name, port, protocol, autherName, forwarder, chainName, directProbe, List.of());
+    }
+
+    public static GostDto AddChainStageEndpoint(Long nodeId, String name, Integer port, String protocol,
+                                                String autherName, JSONObject forwarder, String chainName,
+                                                boolean directProbe, List<String> udpProbeTargets) {
+        JSONObject service = chainRelayService(name, port, protocol, autherName, forwarder, chainName, directProbe, udpProbeTargets);
+        return WebSocketServer.send_msg(nodeId, new JSONArray(java.util.Collections.singletonList(service)), "AddService");
+    }
+
+    private static JSONObject chainRelayService(String name, int port, String protocol, String autherName,
+                                                JSONObject forwarder, String chainName, boolean directProbe, List<String> udpProbeTargets) {
         JSONObject service = new JSONObject();
         service.put("name", name);
         service.put("addr", ":" + port);
@@ -410,7 +509,10 @@ public class GostUtil {
         JSONObject handler = new JSONObject();
         handler.put("type", "relay");
         handler.put("auther", autherName);
-        handler.put("metadata", chainRelayConnectorMetadata());
+        JSONObject metadata = chainRelayConnectorMetadata();
+        if (directProbe) metadata.put("directProbe", true);
+        handler.put("metadata", metadata);
+        if (!udpProbeTargets.isEmpty()) metadata.put("udpProbeTargets", udpProbeTargets);
         if (StringUtils.isNotBlank(chainName)) handler.put("chain", chainName);
         service.put("handler", handler);
 
@@ -418,15 +520,26 @@ public class GostUtil {
         listener.put("type", protocol);
         service.put("listener", listener);
 
-        JSONObject target = new JSONObject();
-        target.put("addr", targetHost != null && targetHost.contains(":") && !targetHost.startsWith("[")
-                ? "[" + targetHost + "]:" + targetPort
-                : targetHost + ":" + targetPort);
-        JSONObject forwarder = new JSONObject();
-        forwarder.put("nodes", new JSONArray(java.util.Collections.singletonList(target)));
-        service.put("forwarder", forwarder);
+        if (forwarder != null) {
+            service.put("forwarder", forwarder);
+        }
+        return service;
+    }
 
-        return WebSocketServer.send_msg(nodeId, new JSONArray(java.util.Collections.singletonList(service)), "AddService");
+    /** Keep every destination in the relay probe allowlist, but give business traffic one fixed winner. */
+    public static GostDto selectChainExitTarget(long nodeId, String name, int port, String protocol,
+                                                String autherName, List<String> targets, String selected, List<String> udpProbeTargets) {
+        JSONObject forwarder = pinnedForwarder(targets, selected);
+        boolean rawUdp = "udp".equals(protocol);
+        JSONArray services = new JSONArray();
+        services.add(chainRelayService(name, port, rawUdp ? "tcp" : protocol, autherName, forwarder, null, true, udpProbeTargets));
+        if (rawUdp) services.add(plainUdpStageConfig(name + "_udp", port, forwarder));
+        return WebSocketServer.send_msg(nodeId, services, "UpdateService");
+    }
+
+    private static JSONObject pinnedForwarder(List<String> targets, String selected) {
+        if (!targets.contains(selected)) throw new IllegalArgumentException("选中的目标已移除");
+        return forwarderConfig(targets, "fifo", null, selected);
     }
 
     public static GostDto DeleteNamedService(Long nodeId, String serviceName) {
@@ -439,7 +552,13 @@ public class GostUtil {
 
     public static GostDto AddChainForwardServices(Long nodeId, String serviceName, Integer port, String host,
             Integer targetPort, String chainName, String udpHost, Integer udpPort, boolean update, boolean paused) {
-        JSONArray services = buildChainForwardServices(serviceName, port, host, targetPort, chainName, udpHost, udpPort);
+        return AddChainForwardServices(nodeId, serviceName, port, formatChainTarget(host, targetPort),
+                chainName, udpHost, udpPort, update, paused);
+    }
+
+    public static GostDto AddChainForwardServices(Long nodeId, String serviceName, Integer port, String ingressTargetAddr,
+            String chainName, String udpHost, Integer udpPort, boolean update, boolean paused) {
+        JSONArray services = buildChainForwardServices(serviceName, port, ingressTargetAddr, chainName, udpHost, udpPort);
         if (paused) {
             for (int i = 0; i < services.size(); i++) services.getJSONObject(i).put("metadata", java.util.Map.of("paused", true));
         }
@@ -451,16 +570,35 @@ public class GostUtil {
                 new JSONArray(java.util.Collections.singletonList(plainUdpStageConfig(serviceName, port, host, targetPort))), "AddService");
     }
 
+    public static GostDto AddPlainUdpStage(Long nodeId, String serviceName, Integer port, JSONObject forwarder) {
+        return WebSocketServer.send_msg(nodeId,
+                new JSONArray(java.util.Collections.singletonList(plainUdpStageConfig(serviceName, port, forwarder))), "AddService");
+    }
+
     public static GostDto AddUdpProbeStage(Long nodeId, String name, int port, String nextHop, String echoTarget, String key) {
         return AddUdpProbeStage(nodeId, name, port, nextHop, echoTarget, key, null);
     }
 
     public static GostDto AddUdpProbeStage(Long nodeId, String name, int port, String nextHop, String echoTarget, String key, String echoKey) {
+        List<String> targets = echoTarget == null ? List.of() : List.of(echoTarget);
+        return AddUdpProbeStage(nodeId, name, port, nextHop, targets, key, echoKey);
+    }
+
+    public static GostDto AddUdpProbeStage(Long nodeId, String name, int port, String nextHop, List<String> echoTargets, String key, String echoKey) {
+        return deployUdpProbeStage(nodeId, name, port, nextHop, echoTargets, key, echoKey, false);
+    }
+
+    public static GostDto deployUdpProbeStage(Long nodeId, String name, int port, String nextHop, List<String> echoTargets, String key, String echoKey, boolean update) {
         JSONObject metadata = new JSONObject();
         metadata.put("fluxchainStunKey", key);
         if (nextHop != null) metadata.put("nextHop", nextHop);
-        if (echoTarget != null) {
-            metadata.put("echoTarget", echoTarget);
+        if (echoTargets != null && !echoTargets.isEmpty()) {
+            metadata.put("echoTarget", echoTargets.get(0));
+            if (echoTargets.size() > 1) {
+                JSONArray array = new JSONArray();
+                array.addAll(echoTargets);
+                metadata.put("echoTargets", array);
+            }
             if (StringUtils.isNotBlank(echoKey)) metadata.put("udpEchoKey", echoKey);
         }
         JSONObject handler = new JSONObject();
@@ -479,10 +617,18 @@ public class GostUtil {
         service.put("handler", handler);
         service.put("listener", listener);
         return WebSocketServer.send_msg(nodeId,
-                new JSONArray(java.util.Collections.singletonList(service)), "AddService");
+                new JSONArray(java.util.Collections.singletonList(service)), update ? "UpdateService" : "AddService");
     }
 
     static JSONObject plainUdpStageConfig(String serviceName, Integer port, String host, Integer targetPort) {
+        JSONObject target = new JSONObject();
+        target.put("addr", formatChainTarget(host, targetPort));
+        JSONObject forwarder = new JSONObject();
+        forwarder.put("nodes", new JSONArray(java.util.Collections.singletonList(target)));
+        return plainUdpStageConfig(serviceName, port, forwarder);
+    }
+
+    static JSONObject plainUdpStageConfig(String serviceName, Integer port, JSONObject forwarder) {
         JSONObject service = new JSONObject();
         service.put("name", serviceName);
         service.put("addr", ":" + port);
@@ -493,10 +639,6 @@ public class GostUtil {
         listener.put("type", "udp");
         listener.put("metadata", chainUdpListenerMetadata());
         service.put("listener", listener);
-        JSONObject target = new JSONObject();
-        target.put("addr", formatChainTarget(host, targetPort));
-        JSONObject forwarder = new JSONObject();
-        forwarder.put("nodes", new JSONArray(java.util.Collections.singletonList(target)));
         service.put("forwarder", forwarder);
         return service;
     }
@@ -528,6 +670,11 @@ public class GostUtil {
 
     static JSONArray buildChainForwardServices(String serviceName, Integer port, String host, Integer targetPort,
             String chainName, String udpHost, Integer udpPort) {
+        return buildChainForwardServices(serviceName, port, formatChainTarget(host, targetPort), chainName, udpHost, udpPort);
+    }
+
+    static JSONArray buildChainForwardServices(String serviceName, Integer port, String ingressTargetAddr,
+            String chainName, String udpHost, Integer udpPort) {
         JSONArray services = new JSONArray();
         for (String protocol : new String[]{"tcp", "udp"}) {
             boolean directUdp = "udp".equals(protocol) && udpHost != null;
@@ -541,7 +688,7 @@ public class GostUtil {
             JSONObject forwarder = new JSONObject();
             JSONArray nodes = new JSONArray();
             JSONObject target = new JSONObject();
-            target.put("addr", formatChainTarget(directUdp ? udpHost : host, directUdp ? udpPort : targetPort));
+            target.put("addr", directUdp ? formatChainTarget(udpHost, udpPort) : ingressTargetAddr);
             nodes.add(target);
             forwarder.put("nodes", nodes);
             service.put("forwarder", forwarder);
@@ -567,12 +714,29 @@ public class GostUtil {
     }
 
     public static GostDto UdpProbeThroughChain(Long nodeId, String firstHop, String key, int timeoutMs, String mode) {
+        return UdpProbeThroughChain(nodeId, firstHop, key, timeoutMs, mode, 0);
+    }
+
+    public static GostDto UdpProbeThroughChain(Long nodeId, String firstHop, String key, int timeoutMs, String mode, int targetIndex) {
         JSONObject data = new JSONObject();
         data.put("address", firstHop);
         data.put("fluxchainStunKey", key);
         data.put("timeout", timeoutMs);
         data.put("mode", mode);
+        if (targetIndex > 0) data.put("targetIndex", targetIndex);
         return WebSocketServer.send_msg(nodeId, data, "UdpStunProbe");
+    }
+
+    public static GostDto probeQuicUdp(Long nodeId, String chain, int timeout, String mode, String echoAddress) {
+        JSONObject data = new JSONObject();
+        data.put("chain", chain);
+        data.put("timeout", timeout);
+        data.put("mode", mode);
+        if ("udp_echo".equals(mode)) {
+            data.put("target", echoAddress);
+            data.put("udpEchoKey", UdpEchoKeyUtil.getEchoKey());
+        }
+        return WebSocketServer.send_msg(nodeId, data, "QuicUdpProbe");
     }
 
     public static GostDto PrepareForwardUdpStun(Long nodeId, String serviceName) {

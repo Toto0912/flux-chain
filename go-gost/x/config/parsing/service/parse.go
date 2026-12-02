@@ -335,6 +335,7 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 		return nil, fmt.Errorf("unknown handler: %s", cfg.Handler.Type)
 	}
 
+	var setPreferredTarget func(string) bool
 	var health *forwardhealth.Monitor
 	if forwarder, ok := h.(handler.Forwarder); ok {
 		var err error
@@ -353,6 +354,9 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 		if err != nil {
 			ln.Close()
 			return nil, err
+		}
+		if p, ok := hop.(interface{ SetPreferredTarget(string) bool }); ok {
+			setPreferredTarget = p.SetPreferredTarget
 		}
 		forwarder.Forward(hop)
 	}
@@ -389,6 +393,7 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 		xservice.ObserverPeriodOption(observerPeriod),
 		xservice.LoggerOption(serviceLogger),
 		xservice.TargetHealthOption(health),
+		xservice.PreferredTargetOption(setPreferredTarget),
 	)
 
 	serviceLogger.Infof("listening on %s/%s", s.Addr().String(), s.Addr().Network())

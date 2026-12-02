@@ -18,6 +18,7 @@ import (
 	xhop "github.com/go-gost/x/hop"
 	xnet "github.com/go-gost/x/internal/net"
 	"github.com/go-gost/x/internal/util/forwarder"
+	"github.com/go-gost/x/internal/util/forwardhealth"
 	"github.com/go-gost/x/internal/util/sniffing"
 	tls_util "github.com/go-gost/x/internal/util/tls"
 	rate_limiter "github.com/go-gost/x/limiter/rate"
@@ -34,6 +35,7 @@ func init() {
 }
 
 type forwardHandler struct {
+	*forwardhealth.BusinessTarget
 	hop      hop.Hop
 	md       metadata
 	options  handler.Options
@@ -74,6 +76,7 @@ func (h *forwardHandler) Init(md md.Metadata) (err error) {
 // Forward implements handler.Forwarder.
 func (h *forwardHandler) Forward(hop hop.Hop) {
 	h.hop = hop
+	h.BusinessTarget = forwardhealth.TrackBusinessTarget(h.options.Service, hop)
 }
 
 func (h *forwardHandler) Handle(ctx context.Context, conn net.Conn, opts ...handler.HandleOption) (err error) {
@@ -222,6 +225,7 @@ func (h *forwardHandler) Handle(ctx context.Context, conn net.Conn, opts ...hand
 	}
 	defer cc.Close()
 
+	h.BusinessTarget.Record(target.Addr)
 	xnet.Transport(conn, cc)
 
 	return nil

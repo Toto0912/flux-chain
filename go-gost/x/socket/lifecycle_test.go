@@ -24,6 +24,86 @@ import (
 	"time"
 )
 
+func TestChainExitPinSwitchAndRollbackKeepListener(t *testing.T) {
+	if logger.Default() == nil {
+		logger.SetDefault(xlogger.NewLogger())
+	}
+	previous := config.Global()
+	config.Set(&config.Config{})
+	defer config.Set(previous)
+	target := func(label byte) string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				c.Write([]byte{label})
+				c.Close()
+			}
+		}()
+		return ln.Addr().String()
+	}
+	first, second := target('a'), target('b')
+	service := config.ServiceConfig{Name: "fcx_pin_test", Addr: "127.0.0.1:0",
+		Listener: &config.ListenerConfig{Type: "tcp"}, Handler: &config.HandlerConfig{Type: "tcp"},
+		Forwarder: &config.ForwarderConfig{Nodes: []*config.ForwardNodeConfig{
+			{Name: "first", Addr: first, Matcher: &config.NodeMatcherConfig{Priority: 1}},
+			{Name: "second", Addr: second},
+		}},
+	}
+	if err := servicestate.Change("create", []config.ServiceConfig{service}, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	defer registry.ServiceRegistry().Unregister(service.Name)
+	running := registry.ServiceRegistry().Get(service.Name)
+	check := func(want byte) {
+		t.Helper()
+		if running != registry.ServiceRegistry().Get(service.Name) {
+			t.Fatal("listener replaced")
+		}
+		c, err := net.DialTimeout("tcp", running.Addr().String(), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(2 * time.Second))
+		c.Write([]byte("test"))
+		var buf [1]byte
+		if _, err := io.ReadFull(c, buf[:]); err != nil || buf[0] != want {
+			t.Fatalf("target %q, want %q: %v", buf, want, err)
+		}
+	}
+	check('a')
+	next := config.CloneService(&service)
+	next.Forwarder.Nodes[0].Matcher, next.Forwarder.Nodes[1].Matcher = nil, &config.NodeMatcherConfig{Priority: 1}
+	if err := servicestate.Change("update", []config.ServiceConfig{*next}, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	check('b')
+	// Force a persistence error after the live pin was changed.
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(dir)
+	if err := os.Mkdir("gost.json", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := servicestate.Change("update", []config.ServiceConfig{service}, nil, true); err == nil {
+		t.Fatal("expected save failure")
+	}
+	check('b')
+}
+
 func TestPauseReloadResumeAndRollback(t *testing.T) {
 	if logger.Default() == nil {
 		logger.SetDefault(xlogger.NewLogger())

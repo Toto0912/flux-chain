@@ -116,3 +116,98 @@ func TestInitAllowsLegacyEchoTargetWithoutKey(t *testing.T) {
 		t.Fatalf("expected %d-byte echoKey, got %d", sha256.Size, len(hValid.echoKey))
 	}
 }
+
+func TestMultiTargetEchoRelayAcrossHops(t *testing.T) {
+	stunKey := bytes.Repeat([]byte{0x31}, sha256.Size)
+	echoKey := bytes.Repeat([]byte{0x32}, sha256.Size)
+	stunKeyHex := hex.EncodeToString(stunKey)
+	echoKeyHex := hex.EncodeToString(echoKey)
+
+	echoListener, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = echoListener.Close() })
+	go func() {
+		buf := make([]byte, 128)
+		for {
+			n, peer, err := echoListener.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n == 60 && string(buf[:4]) == "FCQ2" {
+				reply := make([]byte, 60)
+				copy(reply[:4], "FCR2")
+				copy(reply[4:28], buf[4:28])
+				mac := hmac.New(sha256.New, echoKey)
+				mac.Write(reply[:28])
+				copy(reply[28:60], mac.Sum(nil))
+				_, _ = echoListener.WriteTo(reply, peer)
+			}
+		}
+	}()
+
+	silentTarget, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silentTarget.Close() })
+
+	serveHandler := func(h *probeHandler) string {
+		sock, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln := udp.NewListener(sock, &udp.ListenConfig{
+			Backlog: 8, ReadQueueSize: 8, ReadBufferSize: 128,
+			TTL: time.Second, Logger: logger.Nop(),
+		})
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				peer, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer cancel()
+					_ = h.Handle(ctx, c)
+				}(peer)
+			}
+		}()
+		return ln.Addr().String()
+	}
+
+	exitHandler := &probeHandler{}
+	if err := exitHandler.Init(xmetadata.NewMetadata(map[string]any{
+		"fluxchainStunKey": stunKeyHex,
+		"echoTarget":       silentTarget.LocalAddr().String(),
+		"echoTargets":      []string{silentTarget.LocalAddr().String(), echoListener.LocalAddr().String()},
+		"udpEchoKey":       echoKeyHex,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	exitAddr := serveHandler(exitHandler)
+
+	relayHandler := &probeHandler{}
+	if err := relayHandler.Init(xmetadata.NewMetadata(map[string]any{
+		"fluxchainStunKey": stunKeyHex,
+		"nextHop":          exitAddr,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	entryAddr := serveHandler(relayHandler)
+
+	ctx0, cancel0 := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel0()
+	if _, err := stunprobe.ProbeTarget(ctx0, entryAddr, stunKey, 0); err == nil {
+		t.Fatal("expected index 0 pointing at silent target to time out")
+	}
+
+	ctx1, cancel1 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel1()
+	if _, err := stunprobe.ProbeTarget(ctx1, entryAddr, stunKey, 1); err != nil {
+		t.Fatalf("expected index 1 across multi-hop relay to succeed, got %v", err)
+	}
+}

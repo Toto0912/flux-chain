@@ -74,11 +74,16 @@ public class WebSocketServer extends TextWebSocketHandler {
                 CompletableFuture<GostDto> pending = pendingRequests.remove(session.getId() + "/" + requestId);
                 if (pending != null) {
                     GostDto result = new GostDto();
-                    result.setCode(Boolean.TRUE.equals(body.getBoolean("success")) ? 0 : "missing".equals(body.getString("errorKind")) ? 404 : "limiterMissing".equals(body.getString("errorKind")) ? 422 : 1);
+                    result.setCode(Boolean.TRUE.equals(body.getBoolean("success")) ? 0 : "missing".equals(body.getString("errorKind")) ? 404 : "limiterMissing".equals(body.getString("errorKind")) ? 422 : "probeBusy".equals(body.getString("errorKind")) ? 429 : 1);
                     result.setMsg(Objects.toString(body.getString("message"), "节点回执缺少消息"));
                     result.setData(body.getJSONObject("data"));
                     pending.complete(result);
                 }
+                return;
+            }
+            JSONObject targets = body.getJSONObject("chainBusinessTargets");
+            if (targets != null) {
+                receiveBusinessTargets(session, targets);
                 return;
             }
             JSONObject metrics = new JSONObject();
@@ -96,6 +101,29 @@ public class WebSocketServer extends TextWebSocketHandler {
         } catch (Exception e) {
             log.warn("节点 {} 的消息处理失败，类型 {}", id, e.getClass().getSimpleName());
         }
+    }
+
+    private static final String BUSINESS_TARGETS = "chainBusinessTargets";
+    private static final java.util.regex.Pattern EXIT_NAME = java.util.regex.Pattern.compile("fcx_[0-9]+_[a-f0-9]+");
+
+    @SuppressWarnings("unchecked")
+    private static void receiveBusinessTargets(WebSocketSession session, JSONObject changes) {
+        if (changes.size() > 64) return;
+        var targets = (ConcurrentHashMap<String, String>) session.getAttributes().computeIfAbsent(
+                BUSINESS_TARGETS, key -> new ConcurrentHashMap<String, String>());
+        changes.forEach((name, value) -> {
+            if (name.length() > 100 || !EXIT_NAME.matcher(name).matches() || !(value instanceof String address)) return;
+            if (address.isEmpty()) targets.remove(name);
+            else if (address.length() <= 300 && (targets.size() < 65535 || targets.containsKey(name))) targets.put(name, address);
+        });
+    }
+
+    public static String lastBusinessTarget(long nodeId, String endpoint) {
+        WebSocketSession session = nodeSessions.get(nodeId);
+        if (session == null || !session.isOpen()) return null;
+        Object targets = session.getAttributes().get(BUSINESS_TARGETS);
+        if (targets instanceof java.util.Map<?, ?> values && values.get(endpoint) instanceof String address) return address;
+        return null;
     }
 
     private static AESCrypto getOrCreateCrypto(String secret) {
@@ -324,6 +352,31 @@ public class WebSocketServer extends TextWebSocketHandler {
         return supportsProbe(nodeId, "forwardTargetHealth");
     }
 
+    public static boolean supportsChainMultiTarget(Long nodeId) {
+        return supportsProbe(nodeId, "chainMultiTarget");
+    }
+
+    private static final ThreadLocal<java.util.Map<Long, String>> expectedSessions = new ThreadLocal<>();
+
+    public static <T> T withProbeSessions(java.util.Map<Long, String> sessions, java.util.function.Supplier<T> command) {
+        var previous = expectedSessions.get();
+        expectedSessions.set(sessions);
+        try {
+            return command.get();
+        } finally {
+            if (previous == null) expectedSessions.remove(); else expectedSessions.set(previous);
+        }
+    }
+
+    public static String probeSession(Long nodeId, String... capabilities) {
+        WebSocketSession session = nodeSessions.get(nodeId);
+        if (session == null || !session.isOpen()) return null;
+        for (String capability : capabilities) {
+            if (!Boolean.TRUE.equals(session.getAttributes().get(capability))) return null;
+        }
+        return session.getId();
+    }
+
     public static boolean supportsProbe(Long nodeId, String capability) {
         WebSocketSession session = nodeSessions.get(nodeId);
         return session != null && session.isOpen() && Boolean.TRUE.equals(session.getAttributes().get(capability));
@@ -378,6 +431,13 @@ public class WebSocketServer extends TextWebSocketHandler {
 
     public static GostDto send_msg(Long node_id, Object msg, String type, String requiredCapability) {
         WebSocketSession session = nodeSessions.get(node_id);
+        var expected = expectedSessions.get();
+        if (expected != null && expected.containsKey(node_id)
+                && (session == null || !expected.get(node_id).equals(session.getId()))) {
+            GostDto stale = new GostDto();
+            stale.setMsg("节点连接已更换，等待重新探测");
+            return stale;
+        }
         if (requiredCapability != null && (session == null || !Boolean.TRUE.equals(session.getAttributes().get(requiredCapability)))) {
             GostDto refused = new GostDto();
             refused.setMsg("入口节点不能确认创建时暂停，请先升级节点");

@@ -106,3 +106,19 @@ func TestHandleForwardUdpEchoValidationAndTimeout(t *testing.T) {
 		t.Fatalf("expected udp echo timeout error, got: %v", err)
 	}
 }
+
+func TestHandleUdpStunProbeTargetIndexBounds(t *testing.T) {
+	logger.SetDefault(xlogger.NewLogger())
+	reporter := &WebSocketReporter{ctx: context.Background()}
+	validKey := hex.EncodeToString(bytes.Repeat([]byte{0x5a}, sha256.Size))
+
+	if _, err := reporter.handleUdpStunProbe(map[string]interface{}{
+		"address":          "127.0.0.1:19302",
+		"fluxchainStunKey": validKey,
+		"timeout":          1000,
+		"mode":             "udp_echo",
+		"targetIndex":      16,
+	}); err == nil || !strings.Contains(err.Error(), "索引") {
+		t.Fatalf("expected out-of-range targetIndex error, got: %v", err)
+	}
+}

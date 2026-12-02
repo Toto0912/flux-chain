@@ -16,6 +16,20 @@ export function normalizeTarget(address: string): string {
   return target.slice(0, colon + 1) + String(Number(target.slice(colon + 1)));
 }
 
+export function targetKey(address: string): string {
+  const normalized = normalizeTarget(address);
+  const colon = normalized.lastIndexOf(":");
+  const host = normalized.slice(0, colon);
+  let key = host.startsWith("[") ? new URL("http://" + host).hostname : host.toLowerCase();
+  // URL serializes mapped IPv6 literals with two trailing hexadecimal words.
+  const mapped = /^\[::ffff:([\da-f]+):([\da-f]+)\]$/.exec(key);
+  if (mapped) {
+    const high = parseInt(mapped[1], 16), low = parseInt(mapped[2], 16);
+    key = [high >>> 8, high & 255, low >>> 8, low & 255].join(".");
+  }
+  return key + normalized.slice(colon);
+}
+
 export function validTarget(address: string): boolean {
   const match = /^(\[[0-9a-f:.]+\]|[a-z\d.-]+):(\d{1,5})$/i.exec(address.trim());
   if (!match || Number(match[2]) < 1 || Number(match[2]) > 65535) return false;
@@ -26,7 +40,8 @@ export function validTarget(address: string): boolean {
   if (/^[\d.]+$/.test(host)) {
     return host.split(".").length === 4 && host.split(".").every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
   }
-  return host.length <= 253 && host.split(".").every(part => /^[a-z\d]([a-z\d-]{0,61}[a-z\d])?$/i.test(part));
+  const labels = host.endsWith(".") ? host.slice(0, -1) : host;
+  return labels.length <= 253 && labels.split(".").every(part => /^[a-z\d]([a-z\d-]{0,61}[a-z\d])?$/i.test(part));
 }
 
 export function formatBytes(value: number, rate = false): string {

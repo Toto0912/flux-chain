@@ -164,3 +164,30 @@ func TestRoundRobinKeepsPreviousEligibleTargetsAcrossTotalFailure(t *testing.T) 
 		}
 	}
 }
+
+func TestTimeoutMsSupportsSubSecondThresholds(t *testing.T) {
+	m, err := New(&config.ForwardTargetHealthConfig{
+		TCP:               true,
+		UDPMode:           "off",
+		IntervalSeconds:   5,
+		TimeoutSeconds:    2,
+		TimeoutMs:         2500,
+		SwitchThresholdMs: 2200,
+	}, testNodes, "latency", "relay", nil)
+	if err != nil {
+		t.Fatalf("expected TimeoutMs 2500 with SwitchThresholdMs 2200 to succeed, got %v", err)
+	}
+	if m.timeout.Milliseconds() != 2500 {
+		t.Fatalf("expected timeout 2500ms, got %v", m.timeout)
+	}
+	if _, err := New(&config.ForwardTargetHealthConfig{
+		TCP:               true,
+		UDPMode:           "off",
+		IntervalSeconds:   5,
+		TimeoutSeconds:    2,
+		TimeoutMs:         2500,
+		SwitchThresholdMs: 2600,
+	}, testNodes, "latency", "relay", nil); err == nil {
+		t.Fatal("expected SwitchThresholdMs > TimeoutMs to fail")
+	}
+}

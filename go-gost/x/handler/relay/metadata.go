@@ -4,6 +4,10 @@ import (
 	"crypto"
 	"crypto/tls"
 	"crypto/x509"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-gost/core/bypass"
@@ -14,11 +18,13 @@ import (
 )
 
 type metadata struct {
-	readTimeout time.Duration
-	enableBind  bool
-	noDelay     bool
-	hash        string
-	muxCfg      *mux.Config
+	readTimeout     time.Duration
+	enableBind      bool
+	noDelay         bool
+	udpProbeTargets map[string]bool
+	directProbe     bool
+	hash            string
+	muxCfg          *mux.Config
 
 	observerPeriod       time.Duration
 	observerResetTraffic bool
@@ -37,6 +43,19 @@ type metadata struct {
 	limiterCleanupInterval time.Duration
 }
 
+// Relay address features transmit IPs in binary and DNS names as text.
+func probeAddressKey(address string) string {
+	if ip, err := netip.ParseAddrPort(address); err == nil {
+		return netip.AddrPortFrom(ip.Addr().Unmap(), ip.Port()).String()
+	}
+	host, port, err := net.SplitHostPort(address)
+	n, parseErr := strconv.ParseUint(port, 10, 16)
+	if err == nil && parseErr == nil {
+		return net.JoinHostPort(strings.ToLower(host), strconv.Itoa(int(n)))
+	}
+	return address
+}
+
 func (h *relayHandler) parseMetadata(md mdata.Metadata) (err error) {
 	h.md.readTimeout = mdutil.GetDuration(md, "readTimeout")
 	if h.md.readTimeout <= 0 {
@@ -45,6 +64,13 @@ func (h *relayHandler) parseMetadata(md mdata.Metadata) (err error) {
 
 	h.md.enableBind = mdutil.GetBool(md, "bind")
 	h.md.noDelay = mdutil.GetBool(md, "nodelay")
+	for _, addr := range mdutil.GetStrings(md, "udpProbeTargets") {
+		if h.md.udpProbeTargets == nil {
+			h.md.udpProbeTargets = make(map[string]bool)
+		}
+		h.md.udpProbeTargets[probeAddressKey(addr)] = true
+	}
+	h.md.directProbe = mdutil.GetBool(md, "directProbe")
 	h.md.hash = mdutil.GetString(md, "hash")
 
 	h.md.muxCfg = &mux.Config{

@@ -35,10 +35,19 @@ func ParseKey(value string) ([]byte, error) {
 
 // Probe times one complete request and response across the selected UDP relays.
 func Probe(ctx context.Context, firstHop string, key []byte) (time.Duration, error) {
+	return ProbeTarget(ctx, firstHop, key, 0)
+}
+
+// ProbeTarget times one complete request and response across the selected UDP relays for a target index.
+func ProbeTarget(ctx context.Context, firstHop string, key []byte, targetIndex int) (time.Duration, error) {
+	if targetIndex < 0 || targetIndex > 255 {
+		return 0, errors.New("UDP 回显探测目标索引超出范围")
+	}
 	request := make([]byte, signedLen)
 	if err := fillBindingRequest(request); err != nil {
 		return 0, err
 	}
+	request[8] = byte(targetIndex)
 	binary.BigEndian.PutUint64(request[stunHeaderLen:], uint64(time.Now().Unix()))
 	sign(request, key)
 	_, elapsed, err := exchange(ctx, firstHop, request, signedLen, func(reply []byte) bool {
@@ -50,6 +59,12 @@ func Probe(ctx context.Context, firstHop string, key []byte) (time.Duration, err
 // Relay accepts only an authenticated, short-lived probe. The last node checks
 // either the configured echo service or Google STUN before acknowledging it.
 func Relay(ctx context.Context, nextHop, echoTarget string, packet, key, echoKey []byte) ([]byte, error) {
+	return RelayTargets(ctx, nextHop, nil, echoTarget, packet, key, echoKey)
+}
+
+// RelayTargets forwards or executes a terminal UDP probe against one of echoTargets (selected by packet[8]),
+// falling back to echoTarget or Google STUN when echoTargets is empty.
+func RelayTargets(ctx context.Context, nextHop string, echoTargets []string, echoTarget string, packet, key, echoKey []byte) ([]byte, error) {
 	if !validSigned(packet, key, binding) {
 		return nil, nil
 	}
@@ -61,14 +76,24 @@ func Relay(ctx context.Context, nextHop, echoTarget string, packet, key, echoKey
 	}
 
 	var err error
-	if echoTarget == "" {
-		_, _, err = exchange(ctx, GoogleAddress, packet[:stunHeaderLen], maxSTUNReply, func(reply []byte) bool {
-			return validBindingReply(reply, packet)
+	switch {
+	case len(echoTargets) > 0:
+		idx := int(packet[8])
+		if idx < 0 || idx >= len(echoTargets) {
+			return nil, errors.New("UDP 回显探测目标索引超出范围")
+		}
+		dialer := net.Dialer{}
+		_, err = ProbeFixedEcho(ctx, echoTargets[idx], echoKey, func(ctx context.Context, addr string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "udp", addr)
 		})
-	} else {
+	case echoTarget != "":
 		dialer := net.Dialer{}
 		_, err = ProbeFixedEcho(ctx, echoTarget, echoKey, func(ctx context.Context, addr string) (net.Conn, error) {
 			return dialer.DialContext(ctx, "udp", addr)
+		})
+	default:
+		_, _, err = exchange(ctx, GoogleAddress, packet[:stunHeaderLen], maxSTUNReply, func(reply []byte) bool {
+			return validBindingReply(reply, packet)
 		})
 	}
 	if err != nil {

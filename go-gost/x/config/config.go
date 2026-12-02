@@ -428,6 +428,7 @@ type ForwardTargetHealthConfig struct {
 	UDPEchoPort       int      `yaml:"udpEchoPort,omitempty" json:"udpEchoPort,omitempty"`
 	IntervalSeconds   int      `yaml:"intervalSeconds" json:"intervalSeconds"`
 	TimeoutSeconds    int      `yaml:"timeoutSeconds" json:"timeoutSeconds"`
+	TimeoutMs         int      `yaml:"timeoutMs,omitempty" json:"timeoutMs,omitempty"`
 	SwitchThresholdMs int      `yaml:"switchThresholdMs" json:"switchThresholdMs"`
 }
 

@@ -16,6 +16,59 @@ import (
 	"github.com/go-gost/x/registry"
 )
 
+// A segmented QUIC route contains one entry hop; each relay continues down the selected suffix.
+func (w *WebSocketReporter) handleQuicUdpProbe(data interface{}) (interface{}, error) {
+	var req struct {
+		Chain      string
+		Mode       string
+		Target     string
+		UdpEchoKey string
+		Timeout    int
+	}
+	payload, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(payload, &req); err != nil {
+		return nil, err
+	}
+	if req.Timeout < 1000 || req.Timeout > 5000 {
+		return nil, errors.New("QUIC 探测超时无效")
+	}
+	ch := registry.ChainRegistry().Get(req.Chain)
+	if ch == nil {
+		return nil, errors.New("QUIC 探测路径不存在")
+	}
+	ctx, cancel := context.WithTimeout(w.ctx, time.Duration(req.Timeout)*time.Millisecond)
+	defer cancel()
+	dial := func(ctx context.Context, address string) (net.Conn, error) {
+		route := ch.Route(ctx, "udp", address)
+		if route == nil || len(route.Nodes()) != 1 {
+			return nil, errors.New("QUIC 探测路径不可用")
+		}
+		return dialProbeContext(ctx, func(ctx context.Context) (net.Conn, error) {
+			return route.Dial(ctx, "udp", address)
+		})
+	}
+	var elapsed time.Duration
+	switch req.Mode {
+	case "udp_stun":
+		elapsed, err = stunprobe.ProbeGoogle(ctx, dial)
+	case "udp_echo":
+		key, e := stunprobe.ParseEchoKey(req.UdpEchoKey)
+		if e != nil {
+			return nil, e
+		}
+		elapsed, err = stunprobe.ProbeFixedEcho(ctx, req.Target, key, dial)
+	default:
+		return nil, errors.New("未知 QUIC UDP 探测方式")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return map[string]interface{}{"success": true, "latencyMs": durationMilliseconds(elapsed)}, nil
+}
+
 func prepareForwardUdpStun(data interface{}) (interface{}, error) {
 	var request struct {
 		Service  string `json:"service"`

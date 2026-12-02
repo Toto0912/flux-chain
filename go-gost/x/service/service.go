@@ -33,17 +33,18 @@ import (
 )
 
 type options struct {
-	admission      admission.Admission
-	recorders      []recorder.RecorderObject
-	preUp          []string
-	postUp         []string
-	preDown        []string
-	postDown       []string
-	stats          stats.Stats
-	observer       observer.Observer
-	observerPeriod time.Duration
-	logger         logger.Logger
-	targetHealth   *forwardhealth.Monitor
+	admission       admission.Admission
+	recorders       []recorder.RecorderObject
+	preUp           []string
+	postUp          []string
+	preDown         []string
+	postDown        []string
+	stats           stats.Stats
+	observer        observer.Observer
+	observerPeriod  time.Duration
+	logger          logger.Logger
+	preferredTarget func(string) bool
+	targetHealth    *forwardhealth.Monitor
 }
 
 var protocolFlags atomic.Uint32
@@ -121,6 +122,14 @@ func LoggerOption(logger logger.Logger) Option {
 	return func(opts *options) {
 		opts.logger = logger
 	}
+}
+
+func PreferredTargetOption(set func(string) bool) Option {
+	return func(opts *options) { opts.preferredTarget = set }
+}
+
+func (s *defaultService) SetPreferredTarget(addr string) bool {
+	return s.options.preferredTarget != nil && s.options.preferredTarget(addr)
 }
 
 func TargetHealthOption(monitor *forwardhealth.Monitor) Option {
@@ -341,6 +350,13 @@ func (s *defaultService) Serve() error {
 
 func (s *defaultService) Status() *Status {
 	return s.status
+}
+
+func (s *defaultService) LastBusinessTarget() (string, time.Time) {
+	if h, ok := s.handler.(interface{ LastBusinessTarget() (string, time.Time) }); ok {
+		return h.LastBusinessTarget()
+	}
+	return "", time.Time{}
 }
 
 func (s *defaultService) TargetHealthStatus() map[string]forwardhealth.Snapshot {

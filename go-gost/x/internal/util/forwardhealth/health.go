@@ -65,6 +65,7 @@ type protocolProbe struct {
 
 type Monitor struct {
 	config    config.ForwardTargetHealthConfig
+	timeout   time.Duration
 	strategy  string
 	addresses []string
 	probes    []*protocolProbe
@@ -76,15 +77,19 @@ func New(check *config.ForwardTargetHealthConfig, nodes []*config.ForwardNodeCon
 	if check == nil {
 		return nil, nil
 	}
+	timeoutMs := check.TimeoutSeconds * 1000
+	if check.TimeoutMs > 0 {
+		timeoutMs = check.TimeoutMs
+	}
 	if check.IntervalSeconds < 5 || check.IntervalSeconds > 3600 ||
-		check.TimeoutSeconds < 1 || check.TimeoutSeconds > 5 ||
-		check.SwitchThresholdMs < 1 || check.SwitchThresholdMs > check.TimeoutSeconds*1000 {
+		timeoutMs < 1000 || timeoutMs > 5000 ||
+		check.SwitchThresholdMs < 1 || check.SwitchThresholdMs > timeoutMs {
 		return nil, errors.New("目标探测的间隔、超时或切换阈值无效")
 	}
 	if check.UDPMode != "off" && check.UDPMode != "echo" && check.UDPMode != googleSTUNMode && check.UDPMode != "echo_fixed" {
 		return nil, errors.New("目标 UDP 探测方式无效")
 	}
-	m := &Monitor{config: *check, strategy: strategy, dial: dial}
+	m := &Monitor{config: *check, timeout: time.Duration(timeoutMs) * time.Millisecond, strategy: strategy, dial: dial}
 	if check.UDPMode == "echo_fixed" {
 		if check.UDPEchoPort != 0 && (check.UDPEchoPort < 1 || check.UDPEchoPort > 65535) {
 			return nil, errors.New("UDP 回显端口必须在 1 到 65535 之间")
@@ -329,7 +334,7 @@ func (m *Monitor) measure(parent context.Context, probe *protocolProbe, address 
 	case probeSlots <- struct{}{}:
 		defer func() { <-probeSlots }()
 	}
-	ctx, cancel := context.WithTimeout(parent, time.Duration(m.config.TimeoutSeconds)*time.Second)
+	ctx, cancel := context.WithTimeout(parent, m.timeout)
 	defer cancel()
 	dialUDP := func(ctx context.Context, address string) (net.Conn, error) {
 		return m.dial(ctx, "udp", address)

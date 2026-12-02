@@ -323,6 +323,8 @@ CREATE TABLE IF NOT EXISTS `forward_chain` (
   `in_port` int NOT NULL,
   `target_host` varchar(255) NOT NULL,
   `target_port` int NOT NULL,
+  `remote_addr` longtext NULL,
+  `strategy` varchar(32) NOT NULL DEFAULT 'fifo',
   `protocol` varchar(20) NOT NULL DEFAULT 'tls',
   `hops_json` longtext NOT NULL,
   `paths_json` longtext NOT NULL,

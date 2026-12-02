@@ -123,3 +123,89 @@ func TestProbeFixedEchoRequiresSignedFCR2Reply(t *testing.T) {
 		t.Fatal("expected ProbeFixedEcho with invalid key length to fail")
 	}
 }
+
+func startSignedEchoServer(t *testing.T, key []byte) string {
+	t.Helper()
+	listener, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		buf := make([]byte, 128)
+		for {
+			n, peer, err := listener.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n == echoPacketLen && string(buf[:4]) == echoRequestMagic {
+				mac := hmac.New(sha256.New, key)
+				mac.Write(buf[:echoHeaderLen])
+				if !hmac.Equal(buf[echoHeaderLen:echoPacketLen], mac.Sum(nil)) {
+					continue
+				}
+				reply := make([]byte, echoPacketLen)
+				copy(reply[:4], echoReplyMagic)
+				copy(reply[4:echoHeaderLen], buf[4:echoHeaderLen])
+				replyMac := hmac.New(sha256.New, key)
+				replyMac.Write(reply[:echoHeaderLen])
+				copy(reply[echoHeaderLen:], replyMac.Sum(nil))
+				_, _ = listener.WriteTo(reply, peer)
+			}
+		}
+	}()
+	return listener.LocalAddr().String()
+}
+
+func TestRelayTargetsSelectsEchoTargetByIndexAndValidatesBounds(t *testing.T) {
+	stunKey := bytes.Repeat([]byte{0x11}, sha256.Size)
+	echoKey := bytes.Repeat([]byte{0x22}, sha256.Size)
+	target0 := startSignedEchoServer(t, echoKey)
+	target1 := startSignedEchoServer(t, echoKey)
+	targets := []string{target0, target1}
+
+	for _, idx := range []int{0, 1} {
+		request := make([]byte, signedLen)
+		if err := fillBindingRequest(request); err != nil {
+			t.Fatal(err)
+		}
+		request[8] = byte(idx)
+		binary.BigEndian.PutUint64(request[stunHeaderLen:], uint64(time.Now().Unix()))
+		sign(request, stunKey)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		reply, err := RelayTargets(ctx, "", targets, "", request, stunKey, echoKey)
+		cancel()
+		if err != nil {
+			t.Fatalf("expected index %d to succeed, got %v", idx, err)
+		}
+		if !validSigned(reply, stunKey, bindingOK) || !sameTransaction(reply, request) {
+			t.Fatalf("invalid signed reply for index %d", idx)
+		}
+	}
+
+	outOfRange := make([]byte, signedLen)
+	if err := fillBindingRequest(outOfRange); err != nil {
+		t.Fatal(err)
+	}
+	outOfRange[8] = 2
+	binary.BigEndian.PutUint64(outOfRange[stunHeaderLen:], uint64(time.Now().Unix()))
+	sign(outOfRange, stunKey)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := RelayTargets(ctx, "", targets, "", outOfRange, stunKey, echoKey); err == nil {
+		t.Fatal("expected out-of-range targetIndex to fail")
+	}
+
+	legacyRandomByte := make([]byte, signedLen)
+	if err := fillBindingRequest(legacyRandomByte); err != nil {
+		t.Fatal(err)
+	}
+	legacyRandomByte[8] = 200
+	binary.BigEndian.PutUint64(legacyRandomByte[stunHeaderLen:], uint64(time.Now().Unix()))
+	sign(legacyRandomByte, stunKey)
+	legacyCtx, legacyCancel := context.WithTimeout(context.Background(), time.Second)
+	defer legacyCancel()
+	if reply, err := RelayTargets(legacyCtx, "", nil, target0, legacyRandomByte, stunKey, echoKey); err != nil || !validSigned(reply, stunKey, bindingOK) {
+		t.Fatalf("expected single legacy echoTarget to ignore packet[8], got err=%v", err)
+	}
+}

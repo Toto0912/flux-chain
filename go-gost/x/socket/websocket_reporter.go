@@ -237,6 +237,7 @@ func (w *WebSocketReporter) handleConnection(conn *websocket.Conn) {
 		w.connMutex.Unlock()
 	}()
 	// 主发送循环
+	var previousTargets map[string]string
 	ticker := time.NewTicker(w.pingInterval)
 	defer ticker.Stop()
 
@@ -258,12 +259,68 @@ func (w *WebSocketReporter) handleConnection(conn *websocket.Conn) {
 
 			// 获取系统信息并发送
 			sysInfo := w.collectSystemInfo()
-			if err := w.sendSystemInfo(sysInfo); err != nil {
+			if err := w.sendReport(sysInfo); err != nil {
 				fmt.Printf("❌ 发送系统信息失败: %v，准备重连\n", err)
 				return
 			}
+			current := businessTargets()
+			if err := w.reportTargetChanges(previousTargets, current); err != nil {
+				return
+			}
+			previousTargets = current
 		}
 	}
+}
+
+// TCP and raw UDP may use separate services on the same exit node.
+func businessTargets() map[string]string {
+	targets := make(map[string]string)
+	latest := make(map[string]time.Time)
+	for name, svc := range registry.ServiceRegistry().GetAll() {
+		if !strings.HasPrefix(name, "fcx_") {
+			continue
+		}
+		observed, ok := svc.(interface{ LastBusinessTarget() (string, time.Time) })
+		if !ok {
+			continue
+		}
+		address, at := observed.LastBusinessTarget()
+		endpoint := strings.TrimSuffix(name, "_udp")
+		if address != "" && at.After(latest[endpoint]) {
+			targets[endpoint], latest[endpoint] = address, at
+		}
+	}
+	return targets
+}
+
+// Split changes into bounded frames. A new websocket starts with an empty
+// baseline, so reconnects publish the full current state.
+func (w *WebSocketReporter) reportTargetChanges(previous, current map[string]string) error {
+	changes := make(map[string]string)
+	for key, value := range current {
+		if previous[key] != value {
+			changes[key] = value
+		}
+	}
+	for key := range previous {
+		if _, ok := current[key]; !ok {
+			changes[key] = ""
+		}
+	}
+	for len(changes) > 0 {
+		batch := make(map[string]string)
+		for key, value := range changes {
+			batch[key] = value
+			delete(changes, key)
+			if len(batch) == 64 {
+				break
+			}
+		}
+		if err := w.sendReport(map[string]any{"chainBusinessTargets": batch}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // collectSystemInfo 收集系统信息
@@ -283,8 +340,7 @@ func (w *WebSocketReporter) collectSystemInfo() SystemInfo {
 	}
 }
 
-// sendSystemInfo 发送系统信息
-func (w *WebSocketReporter) sendSystemInfo(sysInfo SystemInfo) error {
+func (w *WebSocketReporter) sendReport(report any) error {
 	w.connMutex.Lock()
 	defer w.connMutex.Unlock()
 
@@ -293,7 +349,7 @@ func (w *WebSocketReporter) sendSystemInfo(sysInfo SystemInfo) error {
 	}
 
 	// 转换为JSON
-	jsonData, err := json.Marshal(sysInfo)
+	jsonData, err := json.Marshal(report)
 	if err != nil {
 		return fmt.Errorf("序列化系统信息失败: %v", err)
 	}
@@ -381,7 +437,7 @@ func (w *WebSocketReporter) dispatchCommand(cmd CommandMessage) {
 	if !w.probeDispatcher.trySubmit(func() { w.routeCommand(cmd) }) {
 		w.sendResponse(CommandResponse{
 			Type: cmd.Type + "Response", RequestId: cmd.RequestId,
-			Success: false, Message: "节点探测并发已满，请稍后重试",
+			ErrorKind: "probeBusy", Success: false, Message: "节点探测并发已满，请稍后重试",
 			Data: TcpPingResponse{Success: false, ErrorMessage: "节点探测并发已满，请稍后重试"},
 		})
 	}
@@ -389,7 +445,7 @@ func (w *WebSocketReporter) dispatchCommand(cmd CommandMessage) {
 
 func isProbeCommand(command string) bool {
 	switch command {
-	case "TcpPing", "UdpStunProbe", "PrepareForwardUdpStun", "ForwardUdpStun", "ForwardTargetHealthStatus":
+	case "TcpPing", "QuicUdpProbe", "UdpStunProbe", "PrepareForwardUdpStun", "ForwardUdpStun", "ForwardTargetHealthStatus":
 		return true
 	default:
 		return false
@@ -472,6 +528,9 @@ func (w *WebSocketReporter) routeCommand(cmd CommandMessage) {
 		tcpPingResult, err = w.handleTcpPing(cmd.Data)
 		response.Type = "TcpPingResponse"
 		response.Data = tcpPingResult
+	case "QuicUdpProbe":
+		response.Type = "QuicUdpProbeResponse"
+		response.Data, err = w.handleQuicUdpProbe(cmd.Data)
 	case "UdpStunProbe":
 		response.Type = "UdpStunProbeResponse"
 		response.Data, err = w.handleUdpStunProbe(cmd.Data)
@@ -961,14 +1020,15 @@ func StartWebSocketReporterWithConfig(addr string, secret string, http int, tls 
 	return reporter
 }
 
-const probeCapabilities = "&pausedIngress=1&registeredLimiter=1&pauseReceipts=1&encryptedCommands=1&udpStunProbe=1&forwardUdpStun=1&forwardTargetHealth=1&udpEchoProbe=1&forwardEgressStun=1&forwardUdpEcho=1&udpEchoAuth=1"
+const probeCapabilities = "&pausedIngress=1&registeredLimiter=1&pauseReceipts=1&encryptedCommands=1&udpStunProbe=1&forwardUdpStun=1&forwardTargetHealth=1&udpEchoProbe=1&forwardEgressStun=1&forwardUdpEcho=1&udpEchoAuth=1&chainMultiTarget=1&quicUdpProbe=1"
 
 func (w *WebSocketReporter) handleUdpStunProbe(data interface{}) (interface{}, error) {
 	var request struct {
-		Address string `json:"address"`
-		Key     string `json:"fluxchainStunKey"`
-		Timeout int    `json:"timeout"`
-		Mode    string `json:"mode"`
+		Address     string `json:"address"`
+		Key         string `json:"fluxchainStunKey"`
+		Timeout     int    `json:"timeout"`
+		Mode        string `json:"mode"`
+		TargetIndex int    `json:"targetIndex"`
 	}
 	jsonData, err := json.Marshal(data)
 	if err != nil {
@@ -985,13 +1045,16 @@ func (w *WebSocketReporter) handleUdpStunProbe(data interface{}) (interface{}, e
 	if request.Timeout < 1000 || request.Timeout > 5000 {
 		return nil, fmt.Errorf("UDP STUN 探测超时必须在 1 至 5 秒之间")
 	}
+	if request.TargetIndex < 0 || request.TargetIndex >= 16 {
+		return nil, fmt.Errorf("UDP 回显探测目标索引超出范围")
+	}
 	key, err := stunprobe.ParseKey(request.Key)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(w.ctx, time.Duration(request.Timeout)*time.Millisecond)
 	defer cancel()
-	elapsed, err := stunprobe.Probe(ctx, request.Address, key)
+	elapsed, err := stunprobe.ProbeTarget(ctx, request.Address, key, request.TargetIndex)
 	if err != nil {
 		if request.Mode == "udp_echo" {
 			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
@@ -1188,18 +1251,15 @@ func tcpPingHost(ctx context.Context, ip string, port int, count int, timeoutMs 
 
 // isValidHostname 验证主机名格式
 func isValidHostname(hostname string) bool {
-	if len(hostname) == 0 || len(hostname) > 253 {
+	labels := strings.TrimSuffix(hostname, ".")
+	if len(labels) > 253 {
 		return false
 	}
-
-	// 简单的主机名验证
-	for _, r := range hostname {
-		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
-			(r >= '0' && r <= '9') || r == '-' || r == '.') {
+	for _, label := range strings.Split(labels, ".") {
+		if !dnsLabel.MatchString(label) {
 			return false
 		}
 	}
-
 	return true
 }
 

@@ -20,6 +20,9 @@ public class ForwardChain extends BaseEntity {
     private Integer inPort;
     private String targetHost;
     private Integer targetPort;
+    private String remoteAddr;
+    @TableField(exist = false) private String lastBusinessTarget;
+    private String strategy;
     private String protocol;
     private String probeMode;
     private Integer udpEchoPort;

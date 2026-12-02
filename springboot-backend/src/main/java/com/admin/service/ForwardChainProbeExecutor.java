@@ -146,7 +146,11 @@ public class ForwardChainProbeExecutor implements AutoCloseable {
         if (closed) return;
         cycles.remove(cycle.chainId);
         runningCount--;
-        if (cycle.manual) manualStatuses.put(cycle.chainId, status);
+        if (cycle.manual) {
+            manualStatuses.put(cycle.chainId, status);
+        } else {
+            manualStatuses.remove(cycle.chainId);
+        }
         dispatch();
     }
 

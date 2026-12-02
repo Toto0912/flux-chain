@@ -475,10 +475,11 @@ export default function ForwardPage() {
     }
     
     if (!form.remoteAddr.trim()) {
-      newErrors.remoteAddr = '请输入远程地址';
+      newErrors.remoteAddr = '请输入目标地址';
     } else {
       // 验证地址格式
       const addresses = form.remoteAddr.split('\n').map(addr => addr.trim()).filter(addr => addr);
+      if (addresses.length > 8) newErrors.remoteAddr = '每条普通转发最多允许 8 个目标地址';
       for (let i = 0; i < addresses.length; i++) {
         const addr = addresses[i];
         if (!validTarget(addr)) {
@@ -1049,6 +1050,10 @@ export default function ForwardPage() {
 
         // 验证远程地址格式 - 支持单个地址或多个地址用逗号分隔
         const addresses = remoteAddr.trim().split(',');
+        if (addresses.length > 8) {
+          setImportResults(prev => [{ line, success: false, message: '每条普通转发最多允许 8 个目标地址' }, ...prev]);
+          continue;
+        }
         const isValidFormat = addresses.every(validTarget);
         
         if (!isValidFormat) {
@@ -1729,14 +1734,14 @@ export default function ForwardPage() {
                     />
                     
                     <Textarea
-                      label="远程地址"
-                      placeholder="请输入远程地址，多个地址用换行分隔&#10;例如:&#10;192.168.1.100:8080&#10;example.com:3000"
+                      label="目标地址"
+                      placeholder="请输入目标地址，多个地址用换行分隔&#10;例如:&#10;192.168.1.100:8080&#10;example.com:3000"
                       value={form.remoteAddr}
                       onChange={(e) => setForm(prev => ({ ...prev, remoteAddr: e.target.value }))}
                       isInvalid={!!errors.remoteAddr}
                       errorMessage={errors.remoteAddr}
                       variant="bordered"
-                      description="格式: IP:端口 或 域名:端口，支持多个地址（每行一个）"
+                      description="格式: IP:端口 或 域名:端口，每行一个，最多 8 个目标地址"
                       minRows={3}
                       maxRows={6}
                     />
@@ -1749,7 +1754,7 @@ export default function ForwardPage() {
                       isInvalid={!!errors.interfaceName}
                       errorMessage={errors.interfaceName}
                       variant="bordered"
-                      description="用于多IP服务器指定使用那个IP请求远程地址，不懂的默认为空就行"
+                      description="用于多IP服务器指定使用那个IP请求目标地址，不懂的默认为空就行"
                     />
                     
                     {hasMultipleTargets && (

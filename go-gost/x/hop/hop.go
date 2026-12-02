@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-gost/core/bypass"
@@ -99,6 +100,7 @@ func LoggerOption(logger logger.Logger) Option {
 }
 
 type chainHop struct {
+	preferred  atomic.Pointer[string]
 	nodes      []*chain.Node
 	mu         sync.RWMutex
 	cancelFunc context.CancelFunc
@@ -138,6 +140,17 @@ func (p *chainHop) Nodes() []*chain.Node {
 	return p.nodes
 }
 
+// SetPreferredTarget switches new connections while keeping the listener and its sessions alive.
+func (p *chainHop) SetPreferredTarget(addr string) bool {
+	for _, node := range p.Nodes() {
+		if node != nil && node.Addr == addr {
+			p.preferred.Store(&addr)
+			return true
+		}
+	}
+	return false
+}
+
 func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
 	var options hop.SelectOptions
 	for _, opt := range opts {
@@ -152,6 +165,7 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
 		return nil
 	}
 
+	preferred := p.preferred.Load()
 	var nodes []*chain.Node
 	for _, node := range p.Nodes() {
 		if node == nil {
@@ -183,6 +197,9 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
 			}
 		}
 
+		if preferred != nil && node.Addr == *preferred {
+			return node
+		}
 		nodes = append(nodes, node)
 	}
 	if len(nodes) == 0 {

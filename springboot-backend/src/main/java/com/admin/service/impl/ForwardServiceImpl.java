@@ -63,7 +63,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
     private static final int UDP_PROBE_TIMEOUT_MS = 3000;
     private static final long USER_DIAGNOSE_COOLDOWN_MS = 5_000L;
     private static final long DIAGNOSE_TIMEOUT_MS = 20_000L;
-    private static final int MAX_FORWARD_TARGETS = 64;
+    private static final int MAX_FORWARD_TARGETS = 8;
     private static final int MAX_FORWARD_TARGET_CHARS = 20_480;
     // A slot is 1,000 units of worst-case work per second. Leave room below the node's 16 live probes.
     private static final int NODE_PROBE_LOAD_LIMIT = 12_000;
@@ -630,8 +630,7 @@ public class ForwardServiceImpl extends ServiceImpl<ForwardMapper, Forward> impl
             return "转发目标地址列表过长，最多允许 " + MAX_FORWARD_TARGET_CHARS + " 个字符";
         }
         long separators = destinations.chars().filter(character -> character == ',').count();
-        if (separators >= MAX_FORWARD_TARGETS &&
-                (previous == null || separators > previous.chars().filter(character -> character == ',').count())) {
+        if (separators >= MAX_FORWARD_TARGETS) {
             return "每条转发最多允许 " + MAX_FORWARD_TARGETS + " 个目标地址";
         }
         return null;

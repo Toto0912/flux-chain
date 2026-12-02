@@ -75,10 +75,11 @@ func normalizeDestination(value string) (string, error) {
 			return "", fmt.Errorf("invalid IP address")
 		}
 	} else {
-		if len(host) > 253 {
+		labels := strings.TrimSuffix(host, ".")
+		if len(labels) > 253 {
 			return "", fmt.Errorf("invalid domain name")
 		}
-		for _, label := range strings.Split(host, ".") {
+		for _, label := range strings.Split(labels, ".") {
 			if !dnsLabel.MatchString(label) {
 				return "", fmt.Errorf("invalid domain name")
 			}

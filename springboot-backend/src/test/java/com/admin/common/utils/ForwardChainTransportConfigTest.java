@@ -66,4 +66,35 @@ class ForwardChainTransportConfigTest {
         JSONArray ingress = GostUtil.buildChainForwardServices("fc_1", 28100, "target", 26000, "route", "2001:db8::1", 28200);
         assertEquals("[2001:db8::1]:28200", target(ingress.getJSONObject(1)));
     }
+
+    @Test
+    void multiTargetIngressUsesSentinelForRelayAndBuildChainForwarderConfiguresHealth() {
+        JSONArray ingress = GostUtil.buildChainForwardServices("fc_9", 28100, GostUtil.CHAIN_SENTINEL_TARGET, "route-0", null, null);
+        assertEquals(GostUtil.CHAIN_SENTINEL_TARGET, target(ingress.getJSONObject(0)));
+        assertEquals(GostUtil.CHAIN_SENTINEL_TARGET, target(ingress.getJSONObject(1)));
+
+        JSONObject tcpHealth = GostUtil.buildChainTargetHealth("tls", "tcp", null, 15000, 2500, 2200, true, null);
+        assertNotNull(tcpHealth);
+        assertTrue(tcpHealth.getBooleanValue("tcp"));
+        assertEquals("off", tcpHealth.getString("udpMode"));
+        assertEquals(3, tcpHealth.getIntValue("timeoutSeconds"));
+        assertEquals(2500, tcpHealth.getIntValue("timeoutMs"));
+        assertEquals(2200, tcpHealth.getIntValue("switchThresholdMs"));
+
+        JSONObject forwarder = GostUtil.buildChainForwarder(java.util.List.of("1.1.1.1:80", "[2001:db8::1]:443"), "latency", tcpHealth);
+        assertEquals(2, forwarder.getJSONArray("nodes").size());
+        assertEquals("fifo", forwarder.getJSONObject("selector").getString("strategy"));
+        assertEquals(1, forwarder.getJSONArray("nodes").getJSONObject(0).getJSONObject("matcher").getIntValue("priority"));
+        assertNull(forwarder.getJSONObject("targetHealth"));
+
+        assertNull(GostUtil.buildChainTargetHealth("udp", "udp_stun", 19302, 30000, 3000, 1000, true, null));
+        assertNull(GostUtil.buildChainTargetHealth("udp", "udp_echo", 19302, 30000, 3000, 1000, true, "k"));
+
+        JSONObject udpHealth = GostUtil.buildChainTargetHealth("udp", "udp_echo", 29302, 30000, 3000, 1000, false, "abc");
+        assertNotNull(udpHealth);
+        assertFalse(udpHealth.getBooleanValue("tcp"));
+        assertEquals("echo_fixed", udpHealth.getString("udpMode"));
+        assertEquals(29302, udpHealth.getIntValue("udpEchoPort"));
+        assertEquals("abc", udpHealth.getString("udpEchoKey"));
+    }
 }

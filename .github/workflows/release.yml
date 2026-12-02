@@ -70,7 +70,7 @@ jobs:
         run: |
           go test -mod=readonly . -count=1
           go test -mod=readonly -race github.com/go-gost/x/config github.com/go-gost/x/observer/stats github.com/go-gost/x/limiter/conn/wrapper github.com/go-gost/x/service github.com/go-gost/x/socket github.com/go-gost/x/listener/grpc github.com/go-gost/x/listener/http2 github.com/go-gost/x/listener/http2/h2 -count=1
-          go test -mod=readonly github.com/go-gost/x/internal/util/forwardhealth github.com/go-gost/x/internal/util/panelurl github.com/go-gost/x/internal/util/stunprobe github.com/go-gost/x/handler/stunprobe github.com/go-gost/x/connector/relay -count=1
+          go test -mod=readonly github.com/go-gost/x/internal/util/forwardhealth github.com/go-gost/x/internal/util/panelurl github.com/go-gost/x/internal/util/stunprobe github.com/go-gost/x/handler/stunprobe github.com/go-gost/x/handler/relay github.com/go-gost/x/connector/relay -count=1
           go test -mod=readonly github.com/go-gost/x/listener/quic -count=1
           (cd ../vite-frontend/udp-echo && GOOS=linux go test -race ./... -count=1)
           CGO_ENABLED=0 go build -mod=readonly -trimpath -o /tmp/fluxchain-node .
@@ -189,10 +189,10 @@ jobs:
           version=$(cat VERSION)
           python3 scripts/check_release.py "$GITHUB_REF_NAME"
           release_notes=$(cat <<'EOF'
-          - **面板登录与升级**：全新安装会在安装目录生成仅属主可读写的 `.initial-admin-password`，管理员首次登录后须改密。已初始化的管理员保留原凭据，升级后请重新登录。
-          - **流量与配额**：改进流量上报确认、周期重置和 24 小时统计；账号停用或配额收紧时，面板会跟踪规则暂停结果。
-          - **转发链与节点**：改进多节点操作的失败恢复、待办清理和暂停状态下的编辑；节点重连后可继续处理未完成的操作。
-          - **安装与恢复**：改进数据库迁移失败处理、临时口令恢复及离线包新装验收。升级前请备份数据库并保留原安装目录及 `.env`，面板与节点请配套升级至 v1.1.8。
+          - **转发链多目标**：每条链最多配置 4 个业务目标，普通转发最多 8 个。最低延迟模式比较路径与目标组合；轮询和随机优先选择能连通更多目标的路径；主备模式按配置顺序尝试直至找到可达目标。
+          - **当前路径**：轮询和随机模式显示出口最近一次业务连接实际选中的地址。尚无记录时显示等待状态，选路探测不会覆盖业务目标。
+          - **探测与兼容**：QUIC 支持选择探测方式。改进多出口故障接管、IPv4 与映射 IPv6 地址去重，以及存量转发链仅改名称时的连接保持。
+          - **升级节点**：先升级面板，再将入口和各跳候选节点逐台更新到 v1.1.9。旧出口无法上报最近使用的业务目标。升级前备份数据库，保留面板安装目录和原有配置。
           EOF
           )
           release_notes+=$'\n\n'"[安装与更新说明](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md)"

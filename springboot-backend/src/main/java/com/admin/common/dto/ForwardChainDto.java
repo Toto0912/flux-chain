@@ -7,6 +7,7 @@ import java.util.List;
 @Data
 public class ForwardChainDto {
     public static final int MIN_PROBE_INTERVAL_MS = 5000;
+    public static final int MAX_TARGETS = 4;
 
     private Long id;
     @NotBlank @Size(min = 2, max = 100)
@@ -15,10 +16,11 @@ public class ForwardChainDto {
     private Long inNodeId;
     @Min(1) @Max(65535)
     private Integer inPort;
-    @NotBlank
     private String targetHost;
-    @NotNull @Min(1) @Max(65535)
+    @Min(1) @Max(65535)
     private Integer targetPort;
+    private String remoteAddr;
+    private String strategy = "fifo";
     private String protocol = "tls";
     private String probeMode;
     @Min(1) @Max(65535)
