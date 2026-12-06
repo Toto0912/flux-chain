@@ -1460,23 +1460,11 @@ export default function ForwardPage() {
   return (
     
       <div className="px-3 lg:px-6 py-8">
-      {isAdmin() && <section>
-        <Button size="sm" variant="flat" onPress={() => cleanupRows ? setCleanupRows(null) : loadCleanup()}>节点清理记录</Button>
-        {cleanupRows && <div>
-          {cleanupRows.length===0 && <p>当前没有遗留清理记录</p>}
-          {cleanupRows.map(row=><div key={row.id}>规则 {row.id} · 等待节点清理 {(row.retirableNodes||[]).map(node=><Button key={node} size="sm" onPress={async()=>{
-            if (!window.confirm(`仅在节点 ${node} 已永久退役且已清除其旧配置后确认。继续？`)) return;
-            const res=await retireForwardNode(row.id,node);
-            if(res.code!==0) toast.error(res.msg); await loadCleanup();
-          }}>确认节点 {node} 退役</Button>)}</div>)}
-          {cleanupRows.length>0 && cleanupRows.length%100===0 && <Button size="sm" onPress={()=>loadCleanup(cleanupRows[cleanupRows.length-1].id)}>读取更多</Button>}
-        </div>}
-      </section>}
         {/* 页面头部 */}
         <div className="flex items-center justify-between mb-6">
           <div className="flex-1">
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center justify-end gap-3">
             {/* 显示模式切换按钮 */}
             <Button
               size="sm"
@@ -1497,7 +1485,28 @@ export default function ForwardPage() {
                 </svg>
               )}
             </Button>
-            
+
+            {isAdmin() && (
+              <div className="relative inline-flex group">
+                <Button
+                  size="sm"
+                  variant="solid"
+                  color="primary"
+                  aria-describedby="node-cleanup-tooltip"
+                  onPress={() => cleanupRows ? setCleanupRows(null) : loadCleanup()}
+                >
+                  节点清理记录
+                </Button>
+                <div
+                  id="node-cleanup-tooltip"
+                  role="tooltip"
+                  className="pointer-events-none invisible opacity-0 group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100 transition-opacity duration-150 absolute right-0 top-full mt-2 z-50 w-72 rounded-lg border border-divider bg-content1 px-3 py-2 text-xs leading-relaxed text-foreground shadow-medium"
+                >
+                  查看已从面板移除但远端节点尚未确认清理的遗留转发规则；若离线节点已永久退役或销毁，可在此手动确认退役以解除节点阻塞。
+                </div>
+              </div>
+            )}
+
             {/* 导入按钮 */}
             <Button
               size="sm"
@@ -1533,6 +1542,40 @@ export default function ForwardPage() {
         
           </div>
         </div>
+
+        {isAdmin() && cleanupRows && (
+          <Card className="mb-6 border border-divider shadow-sm">
+            <CardBody className="space-y-2 py-3 text-sm">
+              {cleanupRows.length === 0 && <p className="text-default-500">当前没有遗留清理记录</p>}
+              {cleanupRows.map(row => (
+                <div key={row.id} className="flex flex-wrap items-center gap-2">
+                  <span>规则 {row.id} · 等待节点清理</span>
+                  {(row.retirableNodes || []).map(node => (
+                    <Button
+                      key={node}
+                      size="sm"
+                      variant="flat"
+                      color="warning"
+                      onPress={async () => {
+                        if (!window.confirm(`仅在节点 ${node} 已永久退役且已清除其旧配置后确认。继续？`)) return;
+                        const res = await retireForwardNode(row.id, node);
+                        if (res.code !== 0) toast.error(res.msg);
+                        await loadCleanup();
+                      }}
+                    >
+                      确认节点 {node} 退役
+                    </Button>
+                  ))}
+                </div>
+              ))}
+              {cleanupRows.length > 0 && cleanupRows.length % 100 === 0 && (
+                <Button size="sm" variant="flat" onPress={() => loadCleanup(cleanupRows[cleanupRows.length - 1].id)}>
+                  读取更多
+                </Button>
+              )}
+            </CardBody>
+          </Card>
+        )}
 
 
         {/* 根据显示模式渲染不同内容 */}

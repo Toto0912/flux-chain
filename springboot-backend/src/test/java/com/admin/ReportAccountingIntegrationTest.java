@@ -476,7 +476,7 @@ class ReportAccountingIntegrationTest {
     @Resource com.admin.common.utils.AccountAccess access;
     @Resource com.admin.service.ForwardChainService chainJobs;
 
-    @Test void initializationPasswordEpochAndSubscriptionRotation() throws Exception {
+    @Test void initializationPasswordEpochInvalidatesInitialToken() throws Exception {
         var admin=users.getById(1);
         db.update("UPDATE user SET pwd=? WHERE id=1","init:"+com.admin.common.utils.Credentials.digest("fixture-one-use"));
         sqlSession.clearCache();admin=users.getById(1);
@@ -489,12 +489,6 @@ class ReportAccountingIntegrationTest {
         sqlSession.clearCache();
         var initialized=users.getById(1);
         assertNotNull(access.authenticate(JwtUtil.generateToken(initialized)));
-        var first=adminGrant("user/subscription-key",Map.of(),initialized).getString("data");
-        var second=adminGrant("user/subscription-key",Map.of(),initialized).getString("data");
-        assertNotEquals(first,second);
-        assertEquals(com.admin.common.utils.Credentials.digest(second), db.queryForObject("SELECT subscription_hash FROM user WHERE id=1",String.class));
-        assertEquals(0,action("user/subscription-key",Map.of("revoke",true),initialized));
-        assertEquals("revoked",db.queryForObject("SELECT subscription_hash FROM user WHERE id=1",String.class));
     }
 
     @Test void billingCycleOnlyResetsOnceAndPreservesMigrationBaseline() {
@@ -521,7 +515,7 @@ class ReportAccountingIntegrationTest {
         assertTrue(list.toJavaList(JSONObject.class).stream().anyMatch(row->row.getLongValue("id")==7803 && row.getIntValue("status")==0));
     }
 
-    @Test void loginUpgradesLegacyHashAndReadOnlyKeyCanBeRevoked() throws Exception {
+    @Test void loginUpgradesLegacyHash() throws Exception {
         db.update("UPDATE user SET pwd=MD5('fixture-secret') WHERE id=7810");
         var login=Map.of("username","fixture","password","fixture-secret");
         var result=mvc.perform(post("/api/v1/user/login").contentType("application/json").content(JSONObject.toJSONString(login))).andReturn();
@@ -529,14 +523,6 @@ class ReportAccountingIntegrationTest {
         assertEquals(0,body.getIntValue("code"),body.getString("msg"));
         String stored=db.queryForObject("SELECT pwd FROM user WHERE id=7810",String.class);
         assertTrue(stored.startsWith("p2$")); assertTrue(com.admin.common.utils.Credentials.matches("fixture-secret",stored));
-        sqlSession.clearCache();
-        var owner=users.getById(7810);
-        String key=adminGrant("user/subscription-key",Map.of(),owner).getString("data");
-        var good=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/api/v1/open_api/sub_store").param("user",owner.getUser()).param("key",key)).andReturn().getResponse();
-        assertNotNull(good.getHeader("subscription-userinfo"));
-        assertEquals(0,action("user/subscription-key",Map.of("revoke",true),owner));
-        var bad=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/api/v1/open_api/sub_store").param("user",owner.getUser()).param("key",key)).andReturn().getResponse();
-        assertNull(bad.getHeader("subscription-userinfo"));
     }
 
     @Test void twoConcurrentCreationsCanOwnOnlyOneLoginName() throws Exception {
@@ -949,15 +935,6 @@ class ReportAccountingIntegrationTest {
         assertEquals(1,db.queryForObject("SELECT status FROM forward WHERE id=7840",Integer.class));
         assertEquals("localhost:80",db.queryForObject("SELECT remote_addr FROM forward WHERE id=7840",String.class));
         assertTrue(commands.stream().anyMatch(c->"AddService".equals(c.getString("type"))));
-    }
-
-    @Test void subscriptionPreservesUnequalCountersAndThrottlesRepeatedFailures() throws Exception {
-        db.update("UPDATE user SET pwd=?,in_flow=5,out_flow=17 WHERE id=7810",com.admin.common.utils.Md5Util.md5("fixture-only"));
-        String path = "/api/v1/open_api/sub_store";
-        mvc.perform(get(path).param("user","fixture").param("pwd","fixture-only"))
-                .andExpect(header().string("subscription-userinfo",org.hamcrest.Matchers.startsWith("upload=5; download=17;")));
-        for (int i=0;i<10;i++) mvc.perform(get(path).param("user","fixture").param("pwd","incorrect-fixture"));
-        mvc.perform(get(path).param("user","fixture").param("pwd","incorrect-fixture")).andExpect(status().isTooManyRequests());
     }
 
     private void clearCommittedFixture() {

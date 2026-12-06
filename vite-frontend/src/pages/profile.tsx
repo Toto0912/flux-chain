@@ -9,8 +9,7 @@ import { toast } from 'react-hot-toast';
 import { useNavigate } from 'react-router-dom';
 import { isWebViewFunc } from '@/utils/panel';
 import { siteConfig } from '@/config/site';
-import { subscriptionUrl } from '@/api/network';
-import { updatePassword, changeSubscriptionKey } from '@/api';
+import { updatePassword } from '@/api';
 import { safeLogout } from '@/utils/logout';
 interface PasswordForm {
   newUsername: string;
@@ -30,14 +29,6 @@ interface MenuItem {
 
 export default function ProfilePage() {
   const navigate = useNavigate();
-  const [subscription, setSubscription] = useState('');
-  const changeKey = async (revoke: boolean) => {
-    if (!window.confirm(revoke ? '撤销当前订阅链接？' : '生成新链接并停用原订阅凭据？')) return;
-    const reply = await changeSubscriptionKey(revoke);
-    if (reply.code !== 0) { toast.error(reply.msg || '订阅操作失败'); return; }
-    setSubscription(revoke ? '' : subscriptionUrl(username,String(reply.data)));
-    toast.success(revoke ? '订阅已撤销' : '新订阅链接只显示本次');
-  };
   const { isOpen, onOpen, onOpenChange } = useDisclosure();
   const [username, setUsername] = useState('');
   const [isAdmin, setIsAdmin] = useState(false);
@@ -258,12 +249,6 @@ export default function ProfilePage() {
       
 
 
-      <section className="px-4 space-y-2" aria-label="只读流量订阅">
-        <h2>只读流量订阅</h2>
-        <Button size="sm" onPress={() => changeKey(false)}>生成订阅链接</Button>
-        <Button size="sm" onPress={() => changeKey(true)}>撤销订阅</Button>
-        {subscription && <Input label="当前订阅链接" value={subscription} readOnly />}
-      </section>
       {/* 修改密码弹窗 */}
       <Modal 
         isOpen={isOpen} 

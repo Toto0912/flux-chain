@@ -23,16 +23,6 @@ import java.util.Map;
 @RequestMapping("/api/v1/user")
 public class UserController extends BaseController {
 
-    @PostMapping("/subscription-key")
-    public R subscriptionKey(@RequestBody Map<String, Boolean> options) {
-        String key = com.admin.common.utils.Credentials.randomToken();
-        boolean revoke = Boolean.TRUE.equals(options.get("revoke"));
-        boolean saved = userService.update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<com.admin.entity.User>()
-                .eq("id", com.admin.common.utils.JwtUtil.getUserIdFromToken())
-                .set("subscription_hash", revoke ? "revoked" : com.admin.common.utils.Credentials.digest(key)));
-        return saved ? R.ok(revoke ? "订阅已撤销" : key) : R.err("账号不存在");
-    }
-
     @LogAnnotation
     @PostMapping("/login")
     public R login(@Validated @RequestBody LoginDto loginDto) {

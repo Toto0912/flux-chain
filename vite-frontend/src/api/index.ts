@@ -82,7 +82,6 @@ export const updateSpeedLimit = (data: any) => Network.post("/speed-limit/update
 export const deleteSpeedLimit = (id: number) => Network.post("/speed-limit/delete", { id });
 
 // 修改密码接口
-export const changeSubscriptionKey = (revoke: boolean) => Network.post("/user/subscription-key", {revoke});
 export const updatePassword = (data: any) => Network.post("/user/updatePassword", data);
 
 // 重置流量接口

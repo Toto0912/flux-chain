@@ -134,11 +134,4 @@ const Network = {
   }
 };
 
-export function subscriptionUrl(user: string, key: string) {
-  const url = new URL("open_api/sub_store", new URL(baseURL, window.location.href));
-  url.searchParams.set("user", user);
-  url.searchParams.set("key", key);
-  return url.toString();
-}
-
 export default Network; 

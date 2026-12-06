@@ -47,10 +47,6 @@ public class User extends BaseEntity {
     @lombok.ToString.Exclude
     private String pwd;
 
-    @com.fasterxml.jackson.annotation.JsonIgnore
-    @lombok.ToString.Exclude
-    private String subscriptionHash;
-
     private Integer roleId;
 
     private Long expTime;
