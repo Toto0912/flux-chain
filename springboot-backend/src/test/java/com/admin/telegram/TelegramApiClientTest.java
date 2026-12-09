@@ -21,7 +21,7 @@ import static org.mockito.Mockito.*;
 
 class TelegramApiClientTest {
 
-    private static final String SECRET_TOKEN = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ12345";
+    private static final String SECRET_TOKEN = "123456789" + ":" + "TEST_" + "b".repeat(26);
 
     private HttpClient httpClient;
     private TelegramApiClient client;

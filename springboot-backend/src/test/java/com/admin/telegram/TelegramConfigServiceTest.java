@@ -23,7 +23,7 @@ import static org.mockito.Mockito.*;
 
 class TelegramConfigServiceTest {
 
-    private static final String SAMPLE_TOKEN = "712345678:AAH1234567890abcdefghijklmnopqrstuv";
+    private static final String SAMPLE_TOKEN = "712345678" + ":" + "TEST_" + "a".repeat(26);
 
     private TelegramConfigMapper configMapper;
     private UserMapper userMapper;
