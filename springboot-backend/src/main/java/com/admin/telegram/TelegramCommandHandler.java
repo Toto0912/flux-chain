@@ -39,6 +39,7 @@ public class TelegramCommandHandler {
     private static final int ADMIN_NODES_PAGE_SIZE = 8;
     private static final int ADMIN_CHAINS_PAGE_SIZE = 6;
     private static final int ADMIN_USERS_PAGE_SIZE = 8;
+    private static final int ADMIN_USER_TUNNELS_PAGE_SIZE = 6;
     private static final int USER_TUNNELS_PAGE_SIZE = 8;
     private static final int USER_FORWARDS_PAGE_SIZE = 6;
     private static final int MAX_MESSAGE_CHARS = 3800;
@@ -49,6 +50,7 @@ public class TelegramCommandHandler {
             .withZone(ZoneId.of("Asia/Shanghai"));
 
     private final ConcurrentHashMap<String, CachedGroupAdmin> groupAdminCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> lastUserSearchByChat = new ConcurrentHashMap<>();
 
     @Autowired
     private TelegramConfigService configService;
@@ -218,11 +220,13 @@ public class TelegramCommandHandler {
         if (cmd == null) {
             return;
         }
+        String arg = extractCommandArg(rawText);
         RenderedMessage rendered = switch (cmd) {
             case "/start", "/menu" -> renderAdminMenu();
             case "/nodes" -> renderAdminNodes(1);
             case "/chains" -> renderAdminChains(1);
-            case "/users" -> renderAdminUsers(1);
+            case "/users" -> arg.isEmpty() ? renderAdminUsers(1) : renderAdminUserSearch(chatId, arg, 1);
+            case "/find", "/search", "/user" -> renderAdminUserSearch(chatId, arg, 1);
             default -> renderAdminMenu();
         };
         deliverResponse(botToken, chatId, messageId, callbackId, rendered);
@@ -239,6 +243,14 @@ public class TelegramCommandHandler {
             rendered = renderAdminChains(parsePage(data.substring("cb:adm:chains:".length())));
         } else if (data.startsWith("cb:adm:users:")) {
             rendered = renderAdminUsers(parsePage(data.substring("cb:adm:users:".length())));
+        } else if (data.startsWith("cb:adm:us:")) {
+            String keyword = lastUserSearchByChat.get(chatId);
+            rendered = hasText(keyword)
+                    ? renderAdminUserSearch(chatId, keyword, parsePage(data.substring("cb:adm:us:".length())))
+                    : renderAdminUsers(1);
+        } else if (data.startsWith("cb:adm:u:")) {
+            rendered = handleAdminUserDetailCallback(data.substring("cb:adm:u:".length()));
+            if (rendered == null) return;
         } else {
             return;
         }
@@ -288,7 +300,8 @@ public class TelegramCommandHandler {
     private RenderedMessage renderAdminMenu() {
         String text = "🛠 <b>FluxChain 管理员只读控制台</b>\n"
                 + "━━━━━━━━━━━━━━\n"
-                + "请选择要查看的系统状态（仅提供只读查询）：";
+                + "请选择要查看的系统状态（仅提供只读查询）：\n"
+                + "💡 发送 <code>/find 关键词</code> 可按用户名模糊查询用户与权限";
         JSONObject markup = inlineKeyboard(List.of(
                 List.of(
                         btn("📡 节点状态", "cb:adm:nodes:1"),
@@ -333,10 +346,10 @@ public class TelegramCommandHandler {
                 String statusIcon = online ? "🟢 在线" : "🔴 离线";
                 String name = TelegramConfigService.escapeHtml(Objects.toString(n.getName(), "-"));
                 String version = TelegramConfigService.escapeHtml(Objects.toString(n.getVersion(), "-"));
-                String ip = TelegramConfigService.escapeHtml(Objects.toString(n.getServerIp(), "-"));
+                String ip = TelegramConfigService.escapeHtml(TelegramConfigService.maskIp(n.getServerIp()));
                 String ports = (n.getPortSta() != null ? n.getPortSta() : "-") + "-" + (n.getPortEnd() != null ? n.getPortEnd() : "-");
                 StringBuilder entry = new StringBuilder();
-                entry.append("<b>#").append(n.getId()).append(" ").append(name).append("</b> · ").append(statusIcon)
+                entry.append("<b>").append(name).append("</b> · ").append(statusIcon)
                         .append("\nIP: <code>").append(ip).append("</code> | 端口: ").append(ports)
                         .append(" | 版本: ").append(version);
                 if (!online && n.getId() != null) {
@@ -390,10 +403,10 @@ public class TelegramCommandHandler {
                 String statusIcon = isRunning ? "🟢 运行中" : "⏸ 已暂停";
                 String name = TelegramConfigService.escapeHtml(Objects.toString(c.getName(), "-"));
                 String entryNode = TelegramConfigService.escapeHtml(
-                        Objects.toString(nodeNames.get(c.getInNodeId()), "节点#" + c.getInNodeId()));
+                        Objects.toString(nodeNames.get(c.getInNodeId()), "未知节点"));
                 String targetSummary = summarizeChainTargets(c);
                 String pathSummary = summarizeChainPath(c);
-                String entry = "<b>#" + c.getId() + " " + name + "</b> · " + statusIcon
+                String entry = "<b>" + name + "</b> · " + statusIcon
                         + "\n入口：" + entryNode + ":" + Objects.toString(c.getInPort(), "-")
                         + " → 目标：<code>" + TelegramConfigService.escapeHtml(targetSummary) + "</code>"
                         + "\n策略：" + TelegramConfigService.escapeHtml(Objects.toString(c.getStrategy(), "fifo"))
@@ -413,6 +426,52 @@ public class TelegramCommandHandler {
         if (users == null) {
             users = Collections.emptyList();
         }
+        return renderAdminUserList(users, requestedPage, "👥 <b>用户信息</b>", "cb:adm:users:", "p", null);
+    }
+
+    private RenderedMessage renderAdminUserSearch(String chatId, String rawKeyword, int requestedPage) {
+        String keyword = trimToEmpty(rawKeyword);
+        if (keyword.isEmpty()) {
+            String text = "🔍 <b>快速查询用户</b>\n"
+                    + "━━━━━━━━━━━━━━\n"
+                    + "请发送：<code>/find 用户名关键词</code>（支持模糊匹配）\n"
+                    + "示例：<code>/find alice</code>";
+            JSONObject markup = inlineKeyboard(List.of(
+                    List.of(btn("👥 全部用户", "cb:adm:users:1"), btn("🏠 返回菜单", "cb:adm:menu"))
+            ));
+            return new RenderedMessage(text, markup);
+        }
+
+        List<User> matches = userMapper.selectList(new QueryWrapper<User>()
+                .ne("role_id", 0)
+                .like("user", keyword)
+                .orderByAsc("id"));
+        if (matches == null) {
+            matches = Collections.emptyList();
+        }
+        lastUserSearchByChat.put(chatId, keyword);
+
+        if (matches.isEmpty()) {
+            String text = "🔍 <b>用户查询结果</b>\n"
+                    + "━━━━━━━━━━━━━━\n"
+                    + "未找到用户名包含 <code>" + TelegramConfigService.escapeHtml(keyword) + "</code> 的普通用户。";
+            JSONObject markup = inlineKeyboard(List.of(
+                    List.of(btn("👥 全部用户", "cb:adm:users:1"), btn("🏠 返回菜单", "cb:adm:menu"))
+            ));
+            return new RenderedMessage(text, markup);
+        }
+
+        if (matches.size() == 1 && matches.get(0).getId() != null) {
+            return renderAdminUserDetail(matches.get(0).getId(), "p", 1, 1);
+        }
+
+        String header = "🔍 <b>用户查询：</b><code>" + TelegramConfigService.escapeHtml(keyword) + "</code>";
+        return renderAdminUserList(matches, requestedPage, header, "cb:adm:us:", "s",
+                btn("👥 全部用户", "cb:adm:users:1"));
+    }
+
+    private RenderedMessage renderAdminUserList(List<User> users, int requestedPage, String titlePrefix,
+                                                String pagePrefix, String sourceTag, Map<String, String> extraNavBtn) {
         long now = clock.millis();
         int total = users.size();
         long active = 0;
@@ -433,22 +492,18 @@ public class TelegramCommandHandler {
         int toIdx = Math.min(total, fromIdx + ADMIN_USERS_PAGE_SIZE);
 
         List<String> lines = new ArrayList<>();
-        lines.add("👥 <b>用户信息</b>（第 " + page + "/" + totalPages + " 页）");
+        lines.add(titlePrefix + "（第 " + page + "/" + totalPages + " 页）");
         lines.add("汇总：共 " + total + " 人 | 🟢 正常 " + active + " | 🔴 停用 " + disabled + " | ⌛ 已到期 " + expired);
         lines.add("━━━━━━━━━━━━━━");
+
+        List<List<Map<String, String>>> rows = new ArrayList<>();
         if (total == 0) {
             lines.add("暂无普通用户。");
         } else {
+            List<Map<String, String>> currentRow = new ArrayList<>();
             for (int i = fromIdx; i < toIdx; i++) {
                 User u = users.get(i);
-                String statusText;
-                if (!Objects.equals(u.getStatus(), 1)) {
-                    statusText = "🔴 停用";
-                } else if (u.getExpTime() != null && u.getExpTime() > 0 && u.getExpTime() < now) {
-                    statusText = "⌛ 已到期";
-                } else {
-                    statusText = "🟢 正常";
-                }
+                String statusText = formatUserStatus(u, now);
                 long usedBytes = safeLong(u.getInFlow()) + safeLong(u.getOutFlow());
                 String totalFlow = u.getFlow() != null ? u.getFlow() + " GB" : "-";
                 String tgBound = hasText(u.getTelegramChatId()) ? "✅" : "➖";
@@ -459,9 +514,167 @@ public class TelegramCommandHandler {
                         + " | 配额：" + Objects.toString(u.getNum(), "0")
                         + " | 到期：" + expStr;
                 lines.add(entry);
+
+                if (u.getId() != null) {
+                    String label = "👤 " + abbreviateButtonLabel(u.getUser(), 24);
+                    currentRow.add(btn(label, "cb:adm:u:" + u.getId() + ":" + sourceTag + ":" + page + ":1"));
+                    if (currentRow.size() == 2) {
+                        rows.add(currentRow);
+                        currentRow = new ArrayList<>();
+                    }
+                }
+            }
+            if (!currentRow.isEmpty()) {
+                rows.add(currentRow);
+            }
+            lines.add("💡 点击下方用户名按钮可查看分配的隧道权限详情");
+        }
+
+        List<Map<String, String>> navRow = new ArrayList<>();
+        if (page > 1) {
+            navRow.add(btn("⬅ 上一页", pagePrefix + (page - 1)));
+        }
+        navRow.add(btn("🔄 刷新", pagePrefix + page));
+        if (page < totalPages) {
+            navRow.add(btn("下一页 ➡", pagePrefix + (page + 1)));
+        }
+        rows.add(navRow);
+
+        List<Map<String, String>> bottomRow = new ArrayList<>();
+        if (extraNavBtn != null) {
+            bottomRow.add(extraNavBtn);
+        }
+        bottomRow.add(btn("🏠 返回菜单", "cb:adm:menu"));
+        rows.add(bottomRow);
+
+        return new RenderedMessage(joinWithinLimit(lines), inlineKeyboard(rows));
+    }
+
+    private RenderedMessage handleAdminUserDetailCallback(String suffix) {
+        String[] parts = suffix.split(":");
+        if (parts.length < 4) {
+            return null;
+        }
+        long userId;
+        try {
+            userId = Long.parseLong(parts[0]);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+        String source = "s".equals(parts[1]) ? "s" : "p";
+        int returnPage = parsePage(parts[2]);
+        int tunnelPage = parsePage(parts[3]);
+        return renderAdminUserDetail(userId, source, returnPage, tunnelPage);
+    }
+
+    private RenderedMessage renderAdminUserDetail(long userId, String source, int returnPage, int requestedTunnelPage) {
+        User u = userMapper.selectById(userId);
+        String backCallback = ("s".equals(source) ? "cb:adm:us:" : "cb:adm:users:") + returnPage;
+        if (u == null || Objects.equals(u.getRoleId(), 0)) {
+            String text = "👤 <b>用户详情</b>\n━━━━━━━━━━━━━━\n未找到该用户或账号已被删除。";
+            JSONObject markup = inlineKeyboard(List.of(
+                    List.of(btn("⬅ 返回列表", backCallback), btn("🏠 返回菜单", "cb:adm:menu"))
+            ));
+            return new RenderedMessage(text, markup);
+        }
+
+        long now = clock.millis();
+        String statusText = formatUserStatus(u, now);
+        long usedBytes = safeLong(u.getInFlow()) + safeLong(u.getOutFlow());
+        String totalFlow = u.getFlow() != null ? u.getFlow() + " GB" : "-";
+        String resetDay = u.getFlowResetTime() != null && u.getFlowResetTime() > 0
+                ? "每月 " + u.getFlowResetTime() + " 日"
+                : "不自动重置";
+        String tgBound = hasText(u.getTelegramChatId()) ? "✅ 已绑定" : "➖ 未绑定";
+
+        List<UserPackageDto.UserTunnelDetailDto> tunnels = userMapper.getUserTunnelDetails(u.getId().intValue());
+        if (tunnels == null) {
+            tunnels = Collections.emptyList();
+        }
+        List<UserPackageDto.UserForwardDetailDto> forwards = userMapper.getUserForwardDetails(u.getId().intValue());
+        if (forwards == null) {
+            forwards = Collections.emptyList();
+        }
+        int fwdTotal = forwards.size();
+        long fwdRunning = forwards.stream().filter(f -> Objects.equals(f.getStatus(), 1)).count();
+
+        int totalTunnels = tunnels.size();
+        int totalPages = Math.max(1, (int) Math.ceil((double) totalTunnels / ADMIN_USER_TUNNELS_PAGE_SIZE));
+        int page = clampPage(requestedTunnelPage, totalPages);
+        int fromIdx = (page - 1) * ADMIN_USER_TUNNELS_PAGE_SIZE;
+        int toIdx = Math.min(totalTunnels, fromIdx + ADMIN_USER_TUNNELS_PAGE_SIZE);
+
+        List<String> lines = new ArrayList<>();
+        lines.add("👤 <b>用户与权限详情</b>");
+        lines.add("━━━━━━━━━━━━━━");
+        lines.add("用户名：<b>" + TelegramConfigService.escapeHtml(u.getUser()) + "</b> · " + statusText);
+        lines.add("Telegram：" + tgBound + " | 转发数：" + fwdTotal + "（🟢 " + fwdRunning + " / ⏸ " + (fwdTotal - fwdRunning) + "）");
+        lines.add("总流量：" + formatBytes(usedBytes) + " / " + totalFlow + "（重置日：" + resetDay + "）");
+        lines.add("转发配额：" + Objects.toString(u.getNum(), "0") + " 条 | 到期：" + formatExpiry(u.getExpTime()));
+        lines.add("━━━━━━━━━━━━━━");
+        lines.add("🛣 <b>已分配隧道权限（" + totalTunnels + "）</b>" + (totalPages > 1 ? " 第 " + page + "/" + totalPages + " 页" : ""));
+
+        if (totalTunnels == 0) {
+            lines.add("暂未分配任何隧道权限。");
+        } else {
+            for (int i = fromIdx; i < toIdx; i++) {
+                UserPackageDto.UserTunnelDetailDto t = tunnels.get(i);
+                long tUsed = safeLong(t.getInFlow()) + safeLong(t.getOutFlow());
+                String tQuota = t.getFlow() != null ? t.getFlow() + " GB" : "-";
+                String billingMode = Integer.valueOf(2).equals(t.getTunnelFlow()) ? "双向" : "单向";
+                String speedText;
+                if (t.getSpeed() != null && t.getSpeed() > 0) {
+                    speedText = hasText(t.getSpeedLimitName())
+                            ? TelegramConfigService.escapeHtml(t.getSpeedLimitName()) + " (" + t.getSpeed() + " Mbps)"
+                            : t.getSpeed() + " Mbps";
+                } else {
+                    speedText = "不限速";
+                }
+                String tReset = t.getFlowResetTime() != null && t.getFlowResetTime() > 0
+                        ? "每月 " + t.getFlowResetTime() + " 日"
+                        : "不重置";
+                lines.add("• <b>" + TelegramConfigService.escapeHtml(Objects.toString(t.getTunnelName(), "未命名隧道")) + "</b>（" + billingMode + "）"
+                        + "\n  流量：" + formatBytes(tUsed) + " / " + tQuota
+                        + " | 配额：" + Objects.toString(t.getNum(), "0") + " 条"
+                        + "\n  限速：" + speedText
+                        + " | 重置：" + tReset
+                        + " | 到期：" + formatExpiry(t.getExpTime()));
             }
         }
-        return new RenderedMessage(joinWithinLimit(lines), paginationMarkup("cb:adm:users:", page, totalPages, "cb:adm:menu"));
+
+        List<List<Map<String, String>>> rows = new ArrayList<>();
+        String detailPrefix = "cb:adm:u:" + userId + ":" + source + ":" + returnPage + ":";
+        if (totalPages > 1) {
+            List<Map<String, String>> pageRow = new ArrayList<>();
+            if (page > 1) {
+                pageRow.add(btn("⬅ 上一页", detailPrefix + (page - 1)));
+            }
+            pageRow.add(btn("🔄 刷新", detailPrefix + page));
+            if (page < totalPages) {
+                pageRow.add(btn("下一页 ➡", detailPrefix + (page + 1)));
+            }
+            rows.add(pageRow);
+        } else {
+            rows.add(List.of(btn("🔄 刷新", detailPrefix + page)));
+        }
+        rows.add(List.of(btn("⬅ 返回列表", backCallback), btn("🏠 返回菜单", "cb:adm:menu")));
+
+        return new RenderedMessage(joinWithinLimit(lines), inlineKeyboard(rows));
+    }
+
+    private static String formatUserStatus(User u, long now) {
+        if (!Objects.equals(u.getStatus(), 1)) {
+            return "🔴 停用";
+        }
+        if (u.getExpTime() != null && u.getExpTime() > 0 && u.getExpTime() < now) {
+            return "⌛ 已到期";
+        }
+        return "🟢 正常";
+    }
+
+    private static String abbreviateButtonLabel(String raw, int maxChars) {
+        String s = Objects.toString(raw, "-");
+        return s.length() <= maxChars ? s : s.substring(0, maxChars - 1) + "…";
     }
 
     private RenderedMessage renderUserMenu(User user, boolean justBound) {
@@ -516,7 +729,7 @@ public class TelegramCommandHandler {
                 String speed = t.getSpeed() != null && t.getSpeed() > 0
                         ? t.getSpeed() + " Mbps"
                         : "不限速";
-                lines.add("• <b>" + TelegramConfigService.escapeHtml(Objects.toString(t.getTunnelName(), "隧道#" + t.getTunnelId())) + "</b>"
+                lines.add("• <b>" + TelegramConfigService.escapeHtml(Objects.toString(t.getTunnelName(), "未命名隧道")) + "</b>"
                         + "\n  流量：" + formatBytes(tunnelUsed) + " / " + tunnelQuota
                         + " | 限速：" + speed
                         + " | 到期：" + formatExpiry(t.getExpTime()));
@@ -564,7 +777,7 @@ public class TelegramCommandHandler {
                 String targetSummary = summarizeCommaTargets(f.getRemoteAddr());
                 lines.add(statusIcon + " <b>" + TelegramConfigService.escapeHtml(Objects.toString(f.getName(), "-")) + "</b>"
                         + "（" + TelegramConfigService.escapeHtml(Objects.toString(f.getTunnelName(), "-")) + "）"
-                        + "\n  入口：<code>" + TelegramConfigService.escapeHtml(Objects.toString(f.getInIp(), "-"))
+                        + "\n  入口：<code>" + TelegramConfigService.escapeHtml(TelegramConfigService.maskIp(f.getInIp()))
                         + ":" + Objects.toString(f.getInPort(), "-") + "</code>"
                         + " → <code>" + TelegramConfigService.escapeHtml(targetSummary) + "</code>"
                         + "\n  已用流量：" + formatBytes(used));
@@ -637,11 +850,11 @@ public class TelegramCommandHandler {
                 return "-";
             }
             if (targets.size() == 1) {
-                return targets.get(0);
+                return TelegramConfigService.maskHostPort(targets.get(0));
             }
-            return targets.get(0) + " (+" + (targets.size() - 1) + ")";
+            return TelegramConfigService.maskHostPort(targets.get(0)) + " (+" + (targets.size() - 1) + ")";
         } catch (Exception e) {
-            return Objects.toString(chain.getTargetHost(), "-") + ":" + Objects.toString(chain.getTargetPort(), "-");
+            return TelegramConfigService.maskIp(chain.getTargetHost()) + ":" + Objects.toString(chain.getTargetPort(), "-");
         }
     }
 
@@ -678,8 +891,8 @@ public class TelegramCommandHandler {
             if (hasText(p)) nonEmpty.add(p.trim());
         }
         if (nonEmpty.isEmpty()) return "-";
-        if (nonEmpty.size() == 1) return nonEmpty.get(0);
-        return nonEmpty.get(0) + " (+" + (nonEmpty.size() - 1) + ")";
+        if (nonEmpty.size() == 1) return TelegramConfigService.maskHostPort(nonEmpty.get(0));
+        return TelegramConfigService.maskHostPort(nonEmpty.get(0)) + " (+" + (nonEmpty.size() - 1) + ")";
     }
 
     static String joinWithinLimit(List<String> blocks) {

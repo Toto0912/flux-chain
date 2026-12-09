@@ -126,6 +126,9 @@ class TelegramNodeMonitorServiceTest {
         nowMillis.addAndGet(60_000L);
         monitor.evaluateNodes();
         verify(apiClient, times(1)).sendMessage(eq("123:token"), eq("123456"), contains("节点长时间离线告警"), isNull());
+        verify(apiClient, times(1)).sendMessage(eq("123:token"), eq("123456"), contains("10.0.*.*"), isNull());
+        verify(apiClient, never()).sendMessage(any(), any(), contains("10.0.0.10"), any());
+        verify(apiClient, never()).sendMessage(any(), any(), contains("(#10)"), any());
 
         // Still offline at 10 minutes -> still only 1 offline alert
         nowMillis.addAndGet(5 * 60_000L);
@@ -147,6 +150,9 @@ class TelegramNodeMonitorServiceTest {
         nowMillis.addAndGet(12_000L);
         monitor.evaluateNodes();
         verify(apiClient, times(1)).sendMessage(eq("123:token"), eq("123456"), contains("节点恢复上线通知"), isNull());
+        verify(apiClient, times(2)).sendMessage(eq("123:token"), eq("123456"), contains("10.0.*.*"), isNull());
+        verify(apiClient, never()).sendMessage(any(), any(), contains("10.0.0.10"), any());
+        verify(apiClient, never()).sendMessage(any(), any(), contains("(#10)"), any());
 
         // Deleting node clears monitor state
         monitor.onNodeDeleted(10L);

@@ -21,6 +21,20 @@ public class TelegramBotRunner {
     private static final int POLL_TIMEOUT_SECONDS = 25;
     private static final long[] BACKOFF_SECONDS = {2L, 5L, 10L, 30L};
 
+    static final List<Map<String, String>> USER_COMMANDS = List.of(
+            Map.of("command", "menu", "description", "打开只读查询菜单"),
+            Map.of("command", "account", "description", "查询个人账号与授权隧道"),
+            Map.of("command", "forwards", "description", "查询我的转发规则")
+    );
+
+    static final List<Map<String, String>> ADMIN_COMMANDS = List.of(
+            Map.of("command", "menu", "description", "打开管理员只读控制台"),
+            Map.of("command", "nodes", "description", "查看节点状态"),
+            Map.of("command", "chains", "description", "查看转发链信息"),
+            Map.of("command", "users", "description", "查看用户信息"),
+            Map.of("command", "find", "description", "按用户名模糊查询用户")
+    );
+
     @Autowired
     private TelegramConfigService configService;
 
@@ -34,6 +48,19 @@ public class TelegramBotRunner {
     private final AtomicLong configEpoch = new AtomicLong(0);
     private volatile boolean running = false;
     private Thread workerThread;
+    private String lastScopedToken;
+    private String lastScopedAdminChatId;
+
+    public TelegramBotRunner() {
+    }
+
+    TelegramBotRunner(TelegramConfigService configService,
+                      TelegramApiClient telegramApiClient,
+                      TelegramCommandHandler commandHandler) {
+        this.configService = configService;
+        this.telegramApiClient = telegramApiClient;
+        this.commandHandler = commandHandler;
+    }
 
     @EventListener(ApplicationReadyEvent.class)
     public synchronized void start() {
@@ -82,7 +109,7 @@ public class TelegramBotRunner {
             }
 
             if (initializedEpoch != currentEpoch) {
-                initializeBotEpoch(token);
+                initializeBotEpoch(token, cfg);
                 initializedEpoch = currentEpoch;
                 errorStreak = 0;
             }
@@ -142,23 +169,58 @@ public class TelegramBotRunner {
         }
     }
 
-    private void initializeBotEpoch(String token) {
+    private void initializeBotEpoch(String token, TelegramConfig cfg) {
         try {
             TelegramApiClient.TelegramApiResult<JSONObject> me = telegramApiClient.getMe(token);
             if (me.isOk() && me.getData() != null) {
                 configService.updateBotUsernameIfChanged(me.getData().getString("username"));
             }
-            telegramApiClient.setMyCommands(token, List.of(
-                    Map.of("command", "menu", "description", "打开只读查询菜单"),
-                    Map.of("command", "account", "description", "查询个人账号与授权隧道"),
-                    Map.of("command", "forwards", "description", "查询我的转发规则"),
-                    Map.of("command", "nodes", "description", "管理员：查看节点状态"),
-                    Map.of("command", "chains", "description", "管理员：查看转发链信息"),
-                    Map.of("command", "users", "description", "管理员：查看用户信息")
-            ));
+            syncBotCommands(token, cfg);
         } catch (Exception e) {
             log.warn("初始化 Telegram Bot 元数据异常: {}", e.getClass().getSimpleName());
         }
+    }
+
+    void syncBotCommands(String token, TelegramConfig cfg) {
+        String currentAdminChatId = cfg != null && cfg.getAdminChatId() != null ? cfg.getAdminChatId().trim() : "";
+
+        if (lastScopedAdminChatId != null && !lastScopedAdminChatId.isEmpty()
+                && token.equals(lastScopedToken)
+                && !lastScopedAdminChatId.equals(currentAdminChatId)) {
+            Map<String, Object> oldScope = buildAdminScope(lastScopedAdminChatId);
+            if (oldScope != null) {
+                telegramApiClient.deleteMyCommands(token, oldScope);
+            }
+        }
+
+        telegramApiClient.deleteMyCommands(token, Map.of("type", "default"));
+        telegramApiClient.deleteMyCommands(token, Map.of("type", "all_group_chats"));
+        telegramApiClient.setMyCommands(token, USER_COMMANDS, Map.of("type", "all_private_chats"));
+
+        if (!currentAdminChatId.isEmpty()) {
+            Map<String, Object> adminScope = buildAdminScope(currentAdminChatId);
+            if (adminScope != null) {
+                telegramApiClient.setMyCommands(token, ADMIN_COMMANDS, adminScope);
+            }
+        }
+
+        lastScopedToken = token;
+        lastScopedAdminChatId = currentAdminChatId;
+    }
+
+    private static Map<String, Object> buildAdminScope(String chatIdText) {
+        if (chatIdText == null || chatIdText.isBlank()) {
+            return null;
+        }
+        String trimmed = chatIdText.trim();
+        Object chatIdValue;
+        try {
+            chatIdValue = Long.parseLong(trimmed);
+        } catch (NumberFormatException e) {
+            chatIdValue = trimmed;
+        }
+        String scopeType = trimmed.startsWith("-") ? "chat_administrators" : "chat";
+        return Map.of("type", scopeType, "chat_id", chatIdValue);
     }
 
     private void waitForChange(long millis, long expectedEpoch) {

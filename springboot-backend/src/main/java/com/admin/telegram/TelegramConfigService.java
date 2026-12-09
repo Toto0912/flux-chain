@@ -43,6 +43,8 @@ public class TelegramConfigService {
     public static final Pattern ADMIN_CHAT_ID_PATTERN = Pattern.compile("^-?[1-9]\\d{4,19}$");
     public static final Pattern USER_CHAT_ID_PATTERN = Pattern.compile("^[1-9]\\d{4,19}$");
     public static final Pattern TELEGRAM_URL_PATTERN = Pattern.compile("^(https://t\\.me/|tg://)[A-Za-z0-9_/+?=&.-]{1,200}$");
+    private static final Pattern IPV4_PATTERN = Pattern.compile("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$");
+    private static final Pattern IPV6_PATTERN = Pattern.compile("^[0-9a-fA-F:]+$");
 
     private static final String KEY_PREFIX = "fluxchain-telegram-token:";
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
@@ -400,6 +402,70 @@ public class TelegramConfigService {
                 .replace("<", "&lt;")
                 .replace(">", "&gt;")
                 .replace("\"", "&quot;");
+    }
+
+    public static String maskIp(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "-";
+        }
+        String[] parts = raw.split("[,\\r\\n]+");
+        List<String> masked = new ArrayList<>();
+        for (String part : parts) {
+            String trimmed = trimToEmpty(part);
+            if (!trimmed.isEmpty()) {
+                masked.add(maskSingleIp(trimmed));
+            }
+        }
+        return masked.isEmpty() ? "-" : String.join(", ", masked);
+    }
+
+    public static String maskHostPort(String endpoint) {
+        if (endpoint == null || endpoint.isBlank()) {
+            return "-";
+        }
+        String trimmed = endpoint.trim();
+        if (trimmed.startsWith("[")) {
+            int close = trimmed.indexOf("]:");
+            if (close > 0) {
+                String hostPart = trimmed.substring(0, close + 1);
+                String portPart = trimmed.substring(close + 2);
+                return maskSingleIp(hostPart) + ":" + portPart;
+            }
+            return maskSingleIp(trimmed);
+        }
+        int firstColon = trimmed.indexOf(':');
+        if (firstColon > 0 && firstColon == trimmed.lastIndexOf(':')) {
+            String hostPart = trimmed.substring(0, firstColon);
+            String portPart = trimmed.substring(firstColon + 1);
+            return maskSingleIp(hostPart) + ":" + portPart;
+        }
+        return maskIp(trimmed);
+    }
+
+    private static String maskSingleIp(String token) {
+        boolean bracketed = token.startsWith("[") && token.endsWith("]") && token.length() > 2;
+        String core = bracketed ? token.substring(1, token.length() - 1) : token;
+        String result;
+        if (IPV4_PATTERN.matcher(core).matches()) {
+            String[] octets = core.split("\\.");
+            result = octets[0] + "." + octets[1] + ".*.*";
+        } else if (core.contains(":") && IPV6_PATTERN.matcher(core).matches()) {
+            if (core.startsWith("::")) {
+                result = "::*:*";
+            } else {
+                String[] segments = core.split(":", -1);
+                if (segments.length >= 2 && !segments[0].isEmpty() && !segments[1].isEmpty()) {
+                    result = segments[0] + ":" + segments[1] + ":*:*";
+                } else if (segments.length >= 1 && !segments[0].isEmpty()) {
+                    result = segments[0] + "::*:*";
+                } else {
+                    result = "*:*:*";
+                }
+            }
+        } else {
+            return token;
+        }
+        return bracketed ? "[" + result + "]" : result;
     }
 
     private String validateAndCleanChannels(List<TelegramChannelDto> input, List<TelegramChannelDto> out) {

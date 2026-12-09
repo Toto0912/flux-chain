@@ -15,6 +15,9 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 
+import java.util.List;
+import java.util.Map;
+
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
@@ -102,5 +105,31 @@ class TelegramApiClientTest {
         for (ILoggingEvent event : logAppender.list) {
             assertFalse(event.getFormattedMessage().contains(SECRET_TOKEN));
         }
+    }
+
+    @Test
+    void sendsScopedSetMyCommandsAndDeleteMyCommands() throws Exception {
+        HttpResponse<String> okResp = mockResponse(200, "{\"ok\":true,\"result\":true}");
+        when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenReturn(okResp);
+
+        TelegramApiClient.TelegramApiResult<Boolean> setRes = client.setMyCommands(
+                SECRET_TOKEN,
+                List.of(Map.of("command", "menu", "description", "打开菜单")),
+                Map.of("type", "all_private_chats")
+        );
+        assertTrue(setRes.isOk());
+
+        TelegramApiClient.TelegramApiResult<Boolean> delRes = client.deleteMyCommands(
+                SECRET_TOKEN,
+                Map.of("type", "default")
+        );
+        assertTrue(delRes.isOk());
+
+        ArgumentCaptor<HttpRequest> reqCaptor = ArgumentCaptor.forClass(HttpRequest.class);
+        verify(httpClient, times(2)).send(reqCaptor.capture(), any());
+        assertEquals("https://api.telegram.org/bot" + SECRET_TOKEN + "/setMyCommands",
+                reqCaptor.getAllValues().get(0).uri().toString());
+        assertEquals("https://api.telegram.org/bot" + SECRET_TOKEN + "/deleteMyCommands",
+                reqCaptor.getAllValues().get(1).uri().toString());
     }
 }

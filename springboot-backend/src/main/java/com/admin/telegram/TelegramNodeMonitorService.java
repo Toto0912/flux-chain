@@ -329,11 +329,11 @@ public class TelegramNodeMonitorService {
 
     static String buildOfflineAlertMessage(Node node, long offlineSince, long offlineMs, int thresholdMinutes) {
         String name = TelegramConfigService.escapeHtml(Objects.toString(node.getName(), "未知节点"));
-        String ip = TelegramConfigService.escapeHtml(Objects.toString(node.getServerIp(), "-"));
+        String ip = TelegramConfigService.escapeHtml(TelegramConfigService.maskIp(node.getServerIp()));
         long minutes = Math.max(1L, offlineMs / 60_000L);
         return "🔴 <b>节点长时间离线告警</b>\n"
                 + "━━━━━━━━━━━━━━\n"
-                + "节点名称：" + name + " (#" + node.getId() + ")\n"
+                + "节点名称：" + name + "\n"
                 + "服务器IP：<code>" + ip + "</code>\n"
                 + "离线时间：" + TIME_FMT.format(Instant.ofEpochMilli(offlineSince)) + "\n"
                 + "已持续离线：" + minutes + " 分钟（阈值：" + thresholdMinutes + " 分钟）";
@@ -341,10 +341,10 @@ public class TelegramNodeMonitorService {
 
     static String buildRecoveryMessage(Node node, long recoveredAt, long offlineDurationMs) {
         String name = TelegramConfigService.escapeHtml(Objects.toString(node.getName(), "未知节点"));
-        String ip = TelegramConfigService.escapeHtml(Objects.toString(node.getServerIp(), "-"));
+        String ip = TelegramConfigService.escapeHtml(TelegramConfigService.maskIp(node.getServerIp()));
         return "🟢 <b>节点恢复上线通知</b>\n"
                 + "━━━━━━━━━━━━━━\n"
-                + "节点名称：" + name + " (#" + node.getId() + ")\n"
+                + "节点名称：" + name + "\n"
                 + "服务器IP：<code>" + ip + "</code>\n"
                 + "恢复时间：" + TIME_FMT.format(Instant.ofEpochMilli(recoveredAt)) + "\n"
                 + "本次累计离线：" + formatDuration(offlineDurationMs);

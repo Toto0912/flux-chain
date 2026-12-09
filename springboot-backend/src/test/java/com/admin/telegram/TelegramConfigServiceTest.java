@@ -166,4 +166,15 @@ class TelegramConfigServiceTest {
         assertEquals(0, service.sendTestNotification("alert").getCode());
         verify(apiClient).sendMessage(eq(SAMPLE_TOKEN), eq("-1001987654321"), anyString(), isNull());
     }
+
+    @Test
+    void masksIpv4AndIpv6LastTwoSegmentsInIpAndHostPort() {
+        assertEquals("-", TelegramConfigService.maskIp(null));
+        assertEquals("133.5.*.*", TelegramConfigService.maskIp("133.5.12.34"));
+        assertEquals("133.5.*.*, 10.0.*.*", TelegramConfigService.maskIp("133.5.12.34,10.0.1.2"));
+        assertEquals("2001:db8:*:*", TelegramConfigService.maskIp("2001:db8:85a3::1"));
+        assertEquals("[2001:db8:*:*]:443", TelegramConfigService.maskHostPort("[2001:db8:85a3::1]:443"));
+        assertEquals("1.1.*.*:443", TelegramConfigService.maskHostPort("1.1.1.1:443"));
+        assertEquals("example.com:8443", TelegramConfigService.maskHostPort("example.com:8443"));
+    }
 }

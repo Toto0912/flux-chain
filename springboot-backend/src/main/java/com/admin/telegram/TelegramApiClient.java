@@ -164,9 +164,31 @@ public class TelegramApiClient {
     }
 
     public TelegramApiResult<Boolean> setMyCommands(String token, List<Map<String, String>> commands) {
+        return setMyCommands(token, commands, null);
+    }
+
+    public TelegramApiResult<Boolean> setMyCommands(String token,
+                                                    List<Map<String, String>> commands,
+                                                    Map<String, Object> scope) {
         JSONObject body = new JSONObject();
         body.put("commands", commands);
+        if (scope != null && !scope.isEmpty()) {
+            body.put("scope", scope);
+        }
         TelegramApiResult<Object> res = postJson(token, "setMyCommands", body, DEFAULT_REQUEST_TIMEOUT);
+        if (!res.isOk()) {
+            return TelegramApiResult.failure(res.getHttpStatus(), res.getErrorCode(),
+                    res.getDescription(), res.getRetryAfterSeconds());
+        }
+        return TelegramApiResult.success(res.getHttpStatus(), Boolean.TRUE);
+    }
+
+    public TelegramApiResult<Boolean> deleteMyCommands(String token, Map<String, Object> scope) {
+        JSONObject body = new JSONObject();
+        if (scope != null && !scope.isEmpty()) {
+            body.put("scope", scope);
+        }
+        TelegramApiResult<Object> res = postJson(token, "deleteMyCommands", body, DEFAULT_REQUEST_TIMEOUT);
         if (!res.isOk()) {
             return TelegramApiResult.failure(res.getHttpStatus(), res.getErrorCode(),
                     res.getDescription(), res.getRetryAfterSeconds());
