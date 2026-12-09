@@ -463,9 +463,29 @@ public class TelegramConfigService {
                 }
             }
         } else {
-            return token;
+            result = maskDomain(core);
         }
         return bracketed ? "[" + result + "]" : result;
+    }
+
+    private static String maskDomain(String domain) {
+        String s = domain.endsWith(".") ? domain.substring(0, domain.length() - 1) : domain;
+        if (s.isEmpty() || "-".equals(s)) {
+            return domain;
+        }
+        String[] parts = s.split("\\.");
+        if (parts.length == 1) {
+            return s.length() <= 2 ? "*" : s.substring(0, 2) + "*";
+        }
+        String first = parts[0];
+        String suffix = parts[parts.length - 1];
+        if (first.length() <= 2) {
+            return "*." + suffix;
+        }
+        if (parts.length == 2) {
+            return first.substring(0, 2) + "*." + suffix;
+        }
+        return first.substring(0, 2) + "*.*." + suffix;
     }
 
     private String validateAndCleanChannels(List<TelegramChannelDto> input, List<TelegramChannelDto> out) {

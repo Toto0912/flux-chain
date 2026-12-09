@@ -175,6 +175,11 @@ class TelegramConfigServiceTest {
         assertEquals("2001:db8:*:*", TelegramConfigService.maskIp("2001:db8:85a3::1"));
         assertEquals("[2001:db8:*:*]:443", TelegramConfigService.maskHostPort("[2001:db8:85a3::1]:443"));
         assertEquals("1.1.*.*:443", TelegramConfigService.maskHostPort("1.1.1.1:443"));
-        assertEquals("example.com:8443", TelegramConfigService.maskHostPort("example.com:8443"));
+        assertEquals("ex*.com:8443", TelegramConfigService.maskHostPort("example.com:8443"));
+        assertEquals("ak*.*.xyz:11301", TelegramConfigService.maskHostPort("akira.node.xyz:11301"));
+        assertEquals("ak*.*.xyz", TelegramConfigService.maskIp("akira.a.b.xyz"));
+        assertEquals("*.xyz", TelegramConfigService.maskIp("a.xyz"));
+        assertEquals("*.xyz:443", TelegramConfigService.maskHostPort("ab.xyz:443"));
+        assertEquals("*.xyz", TelegramConfigService.maskIp("ab.sub.xyz"));
     }
 }
