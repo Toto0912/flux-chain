@@ -14,6 +14,7 @@ import com.admin.mapper.UserTunnelMapper;
 import com.admin.service.ViteConfigService;
 import com.admin.telegram.dto.TelegramUserNotifyUpdateRequest;
 import com.alibaba.fastjson2.JSONObject;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -225,5 +226,29 @@ class TelegramUserNotifyServiceTest {
         alice.setExpTime(nowMillis.get() + DAY);
         notifyService.evaluateUserAlerts();
         verify(apiClient, times(3)).sendMessage(any(), any(), any(), any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void nullThresholdsFallbackToDefaultsOnSave() {
+        alice.setTelegramNotifyExpireDays(10);
+        alice.setTelegramNotifyRemainFlowGb(20);
+        when(userMapper.update(isNull(), any())).thenReturn(1);
+
+        TelegramUserNotifyUpdateRequest req = new TelegramUserNotifyUpdateRequest();
+        req.setNotifyEnabled(true);
+        req.setNotifyExpireDays(null);
+        req.setNotifyRemainFlowGb(null);
+
+        R ok = notifyService.updateNotifySettings(2L, 1, req);
+        assertEquals(0, ok.getCode());
+
+        ArgumentCaptor<UpdateWrapper<User>> wrapperCaptor = ArgumentCaptor.forClass(UpdateWrapper.class);
+        verify(userMapper).update(isNull(), wrapperCaptor.capture());
+        UpdateWrapper<User> wrapper = wrapperCaptor.getValue();
+        assertTrue(wrapper.getSqlSet().contains("telegram_notify_expire_days"));
+        assertTrue(wrapper.getSqlSet().contains("telegram_notify_remain_flow_gb"));
+        assertTrue(wrapper.getParamNameValuePairs().containsValue(TelegramUserNotifyService.DEFAULT_EXPIRE_DAYS));
+        assertTrue(wrapper.getParamNameValuePairs().containsValue(TelegramUserNotifyService.DEFAULT_REMAIN_FLOW_GB));
     }
 }

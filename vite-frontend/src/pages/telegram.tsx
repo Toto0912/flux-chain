@@ -22,6 +22,8 @@ import { isAdmin } from '@/utils/auth';
 import { writeClipboard } from '@/utils/clipboard';
 
 const CHAT_ID_PATTERN = /^[1-9]\d{4,19}$/;
+const DEFAULT_NOTIFY_EXPIRE_DAYS = 3;
+const DEFAULT_NOTIFY_REMAIN_FLOW_GB = 5;
 
 const TelegramLogo = ({ className }: { className?: string }) => (
   <svg className={className} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -238,8 +240,10 @@ export default function TelegramPage() {
 
   const handleSaveNotify = async () => {
     if (savingNotify || !notifyHasChanges) return;
-    const expireDays = Number(notifyForm.expireDays);
-    const remainFlowGb = Number(notifyForm.remainFlowGb);
+    const expireRaw = notifyForm.expireDays.trim();
+    const flowRaw = notifyForm.remainFlowGb.trim();
+    const expireDays = expireRaw === '' ? DEFAULT_NOTIFY_EXPIRE_DAYS : Number(expireRaw);
+    const remainFlowGb = flowRaw === '' ? DEFAULT_NOTIFY_REMAIN_FLOW_GB : Number(flowRaw);
 
     if (notifyForm.enabled) {
       if (!Number.isInteger(expireDays) || expireDays < 1 || expireDays > 365) {
@@ -254,8 +258,14 @@ export default function TelegramPage() {
 
     const payload = {
       notifyEnabled: notifyForm.enabled,
-      notifyExpireDays: Number.isInteger(expireDays) && expireDays >= 1 ? expireDays : 3,
-      notifyRemainFlowGb: Number.isInteger(remainFlowGb) && remainFlowGb >= 1 ? remainFlowGb : 5,
+      notifyExpireDays:
+        Number.isInteger(expireDays) && expireDays >= 1 && expireDays <= 365
+          ? expireDays
+          : DEFAULT_NOTIFY_EXPIRE_DAYS,
+      notifyRemainFlowGb:
+        Number.isInteger(remainFlowGb) && remainFlowGb >= 1 && remainFlowGb <= 10000
+          ? remainFlowGb
+          : DEFAULT_NOTIFY_REMAIN_FLOW_GB,
     };
 
     setSavingNotify(true);
@@ -600,7 +610,7 @@ export default function TelegramPage() {
                       variant="bordered"
                     />
                     <p className="text-xs text-default-500">
-                      账号或隧道权限剩余有效期少于该天数时发送提醒（默认 3 天，范围 1–365 天）
+                      账号或隧道权限剩余有效期少于该天数时发送提醒（留空默认 3 天，范围 1–365 天）
                     </p>
                   </div>
 
@@ -616,7 +626,7 @@ export default function TelegramPage() {
                       variant="bordered"
                     />
                     <p className="text-xs text-default-500">
-                      账号或隧道权限剩余流量少于该数值时发送提醒（默认 5 GB，范围 1–10000 GB）
+                      账号或隧道权限剩余流量少于该数值时发送提醒（留空默认 5 GB，范围 1–10000 GB）
                     </p>
                   </div>
                 </div>

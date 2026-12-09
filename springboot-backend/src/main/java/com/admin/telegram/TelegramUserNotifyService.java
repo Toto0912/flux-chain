@@ -172,22 +172,20 @@ public class TelegramUserNotifyService {
         Integer rawFlow = req.getNotifyRemainFlowGb();
 
         if (enabled) {
-            if (rawDays == null || rawDays < 1 || rawDays > MAX_EXPIRE_DAYS) {
+            if (rawDays != null && (rawDays < 1 || rawDays > MAX_EXPIRE_DAYS)) {
                 return R.err("到期时间提醒阈值必须为 1 到 " + MAX_EXPIRE_DAYS + " 之间的整数（天）");
             }
-            if (rawFlow == null || rawFlow < 1 || rawFlow > MAX_REMAIN_FLOW_GB) {
+            if (rawFlow != null && (rawFlow < 1 || rawFlow > MAX_REMAIN_FLOW_GB)) {
                 return R.err("剩余流量提醒阈值必须为 1 到 " + MAX_REMAIN_FLOW_GB + " 之间的整数（GB）");
             }
         }
 
-        int expireDays = rawDays != null && rawDays >= 1 && rawDays <= MAX_EXPIRE_DAYS
-                ? rawDays
-                : (user.getTelegramNotifyExpireDays() != null && user.getTelegramNotifyExpireDays() >= 1
-                ? user.getTelegramNotifyExpireDays() : DEFAULT_EXPIRE_DAYS);
-        int remainFlowGb = rawFlow != null && rawFlow >= 1 && rawFlow <= MAX_REMAIN_FLOW_GB
-                ? rawFlow
-                : (user.getTelegramNotifyRemainFlowGb() != null && user.getTelegramNotifyRemainFlowGb() >= 1
-                ? user.getTelegramNotifyRemainFlowGb() : DEFAULT_REMAIN_FLOW_GB);
+        int expireDays = rawDays == null
+                ? DEFAULT_EXPIRE_DAYS
+                : (rawDays >= 1 && rawDays <= MAX_EXPIRE_DAYS ? rawDays : effectiveExpireDays(user));
+        int remainFlowGb = rawFlow == null
+                ? DEFAULT_REMAIN_FLOW_GB
+                : (rawFlow >= 1 && rawFlow <= MAX_REMAIN_FLOW_GB ? rawFlow : effectiveRemainFlowGb(user));
 
         userMapper.update(null, new UpdateWrapper<User>()
                 .eq("id", userId)
