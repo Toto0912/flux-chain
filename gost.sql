@@ -64,11 +64,16 @@ CREATE TABLE `node` (
   `port_sta` int(10) NOT NULL,
   `port_end` int(10) NOT NULL,
   `version` varchar(100) DEFAULT NULL,
+  `last_online_time` bigint(20) DEFAULT NULL,
+  `last_offline_time` bigint(20) DEFAULT NULL,
   `http` int(10) NOT NULL DEFAULT '0',
   `tls` int(10) NOT NULL DEFAULT '0',
   `socks` int(10) NOT NULL DEFAULT '0',
   `created_time` bigint(20) NOT NULL,
   `updated_time` bigint(20) DEFAULT NULL,
+  `telegram_chat_id` varchar(64) NULL,
+  `telegram_bound_time` bigint(20) NULL,
+  UNIQUE KEY `uk_user_telegram_chat_id` (`telegram_chat_id`),
   `status` int(10) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -86,6 +91,9 @@ CREATE TABLE `speed_limit` (
   `tunnel_name` varchar(100) NOT NULL,
   `created_time` bigint(20) NOT NULL,
   `updated_time` bigint(20) DEFAULT NULL,
+  `telegram_chat_id` varchar(64) NULL,
+  `telegram_bound_time` bigint(20) NULL,
+  UNIQUE KEY `uk_user_telegram_chat_id` (`telegram_chat_id`),
   `status` int(10) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -151,6 +159,9 @@ CREATE TABLE `user` (
   `num` int(10) NOT NULL,
   `created_time` bigint(20) NOT NULL,
   `updated_time` bigint(20) DEFAULT NULL,
+  `telegram_chat_id` varchar(64) NULL,
+  `telegram_bound_time` bigint(20) NULL,
+  UNIQUE KEY `uk_user_telegram_chat_id` (`telegram_chat_id`),
   `status` int(10) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -369,3 +380,20 @@ CREATE TABLE IF NOT EXISTS limiter_cleanup (
  node_id BIGINT NOT NULL, limiter_id BIGINT NOT NULL, version CHAR(36) NOT NULL,
  PRIMARY KEY(node_id,limiter_id)
 ) ENGINE=InnoDB;
+
+-- Telegram Bot 配置表（单行配置 id = 1）
+CREATE TABLE IF NOT EXISTS `telegram_config` (
+  `id` int NOT NULL,
+  `enabled` tinyint(1) NOT NULL DEFAULT 0,
+  `bot_token_enc` varchar(512) NULL,
+  `bot_token_mask` varchar(64) NULL,
+  `bot_username` varchar(100) NULL,
+  `bot_url` varchar(255) NULL,
+  `admin_chat_id` varchar(64) NULL,
+  `alert_chat_id` varchar(64) NULL,
+  `node_alert_enabled` tinyint(1) NOT NULL DEFAULT 0,
+  `node_offline_minutes` int NOT NULL DEFAULT 5,
+  `channels_json` longtext NULL,
+  `updated_time` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

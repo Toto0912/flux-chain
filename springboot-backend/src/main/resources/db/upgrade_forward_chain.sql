@@ -193,3 +193,40 @@ SET @chain_strategy_migration = IF(
 PREPARE chain_strategy_stmt FROM @chain_strategy_migration;
 EXECUTE chain_strategy_stmt;
 DEALLOCATE PREPARE chain_strategy_stmt;
+
+-- Telegram Bot 配置与绑定支持（兼容 MySQL 5.7，幂等执行）
+CREATE TABLE IF NOT EXISTS `telegram_config` (
+  `id` int NOT NULL,
+  `enabled` tinyint(1) NOT NULL DEFAULT 0,
+  `bot_token_enc` varchar(512) NULL,
+  `bot_token_mask` varchar(64) NULL,
+  `bot_username` varchar(100) NULL,
+  `bot_url` varchar(255) NULL,
+  `admin_chat_id` varchar(64) NULL,
+  `alert_chat_id` varchar(64) NULL,
+  `node_alert_enabled` tinyint(1) NOT NULL DEFAULT 0,
+  `node_offline_minutes` int NOT NULL DEFAULT 5,
+  `channels_json` longtext NULL,
+  `updated_time` bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='user' AND column_name='telegram_chat_id'),
+  'SELECT 1', 'ALTER TABLE `user` ADD COLUMN `telegram_chat_id` varchar(64) NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='user' AND column_name='telegram_bound_time'),
+  'SELECT 1', 'ALTER TABLE `user` ADD COLUMN `telegram_bound_time` bigint NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='user' AND index_name='uk_user_telegram_chat_id' AND non_unique=0),
+  'SELECT 1', 'ALTER TABLE `user` ADD UNIQUE INDEX uk_user_telegram_chat_id (`telegram_chat_id`)');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='node' AND column_name='last_online_time'),
+  'SELECT 1', 'ALTER TABLE `node` ADD COLUMN `last_online_time` bigint NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='node' AND column_name='last_offline_time'),
+  'SELECT 1', 'ALTER TABLE `node` ADD COLUMN `last_offline_time` bigint NULL');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;

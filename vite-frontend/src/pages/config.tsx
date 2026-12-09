@@ -2,13 +2,20 @@ import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Button } from "@heroui/button";
 import { Card, CardBody, CardHeader } from "@heroui/card";
+import { Chip } from "@heroui/chip";
 import { Input } from "@heroui/input";
 import { Spinner } from "@heroui/spinner";
 import { Divider } from "@heroui/divider";
 import { Switch } from "@heroui/switch";
 import { Select, SelectItem } from "@heroui/select";
 import toast from 'react-hot-toast';
-import { updateConfigs } from '@/api';
+import {
+  getTelegramAdminConfig,
+  TelegramChannel,
+  testTelegramNotification,
+  updateConfigs,
+  updateTelegramAdminConfig,
+} from '@/api';
 import { SettingsIcon } from '@/components/icons';
 
 import { isAdmin } from '@/utils/auth';
@@ -30,6 +37,48 @@ const SaveIcon = ({ className }: { className?: string }) => (
     <polyline points="7,3 7,8 15,8" />
   </svg>
 );
+
+const TelegramIcon = ({ className }: { className?: string }) => (
+  <svg className={className} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z" />
+  </svg>
+);
+
+const TG_TOKEN_REGEX = /^\d{5,16}:[A-Za-z0-9_-]{20,128}$/;
+const TG_CHAT_ID_REGEX = /^-?[1-9]\d{4,19}$/;
+
+const normalizeTelegramUrl = (raw: string): string => {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('http://t.me/')) {
+    return 'https://t.me/' + trimmed.slice('http://t.me/'.length);
+  }
+  return trimmed;
+};
+
+const isValidTelegramUrl = (url: string): boolean =>
+  url.startsWith('https://t.me/') || url.startsWith('tg://');
+
+interface TelegramFormState {
+  enabled: boolean;
+  botToken: string;
+  botUrl: string;
+  adminChatId: string;
+  alertChatId: string;
+  nodeAlertEnabled: boolean;
+  nodeOfflineMinutes: string;
+  channels: TelegramChannel[];
+}
+
+const DEFAULT_TG_FORM: TelegramFormState = {
+  enabled: false,
+  botToken: '',
+  botUrl: '',
+  adminChatId: '',
+  alertChatId: '',
+  nodeAlertEnabled: false,
+  nodeOfflineMinutes: '5',
+  channels: [],
+};
 
 interface ConfigItem {
   key: string;
@@ -111,6 +160,18 @@ export default function ConfigPage() {
   const [saving, setSaving] = useState(false);
   const [originalConfigs, setOriginalConfigs] = useState<Record<string, string>>(initialConfigs);
 
+  // Telegram Bot 配置状态
+  const [tgForm, setTgForm] = useState<TelegramFormState>(DEFAULT_TG_FORM);
+  const [tgOriginal, setTgOriginal] = useState<TelegramFormState>(DEFAULT_TG_FORM);
+  const [tgTokenConfigured, setTgTokenConfigured] = useState(false);
+  const [tgTokenMask, setTgTokenMask] = useState('');
+  const [tgShowToken, setTgShowToken] = useState(false);
+  const [tgSaving, setTgSaving] = useState(false);
+  const [tgTesting, setTgTesting] = useState<'admin' | 'alert' | null>(null);
+  const tgSaveInFlight = useRef(false);
+
+  const tgHasChanges = JSON.stringify(tgForm) !== JSON.stringify(tgOriginal);
+
   const hasChanges = [...new Set([...Object.keys(configs),...Object.keys(originalConfigs)])]
     .some(key => configs[key] !== originalConfigs[key]);
 
@@ -124,12 +185,41 @@ export default function ConfigPage() {
   }, [navigate]);
 
   // 加载配置数据（优先从缓存）
+  const loadTelegramConfig = async () => {
+    try {
+      const res = await getTelegramAdminConfig();
+      if (res.code === 0 && res.data) {
+        const next: TelegramFormState = {
+          enabled: Boolean(res.data.enabled),
+          botToken: '',
+          botUrl: res.data.botUrl || '',
+          adminChatId: res.data.adminChatId || '',
+          alertChatId: res.data.alertChatId || '',
+          nodeAlertEnabled: Boolean(res.data.nodeAlertEnabled),
+          nodeOfflineMinutes: String(res.data.nodeOfflineMinutes || 5),
+          channels: Array.isArray(res.data.channels)
+            ? res.data.channels.map(ch => ({ name: ch.name || '', url: ch.url || '' }))
+            : [],
+        };
+        setTgForm(next);
+        setTgOriginal(JSON.parse(JSON.stringify(next)));
+        setTgTokenConfigured(Boolean(res.data.tokenConfigured));
+        setTgTokenMask(res.data.botTokenMask || '');
+      }
+    } catch {
+      // 后端尚未就绪时保持默认关闭状态，不阻塞基本设置加载
+    }
+  };
+
   const loadConfigs = async () => {
     const current = ++generation.current;
     setLoading(true);
     setFailed(false);
     try {
-      const data = await getCachedConfigs();
+      const [data] = await Promise.all([
+        getCachedConfigs(),
+        loadTelegramConfig(),
+      ]);
       if (current !== generation.current) return;
       setConfigs(data);
       setOriginalConfigs({...data});
@@ -199,6 +289,144 @@ export default function ConfigPage() {
     } finally {
       saveInFlight.current = false;
       setSaving(false);
+    }
+  };
+
+  // 保存 Telegram Bot 配置
+  const handleSaveTelegram = async () => {
+    if (tgSaveInFlight.current || !tgHasChanges) return;
+
+    const tokenTrimmed = tgForm.botToken.trim();
+    const adminChatIdTrimmed = tgForm.adminChatId.trim();
+    const alertChatIdTrimmed = tgForm.alertChatId.trim();
+    const normalizedBotUrl = normalizeTelegramUrl(tgForm.botUrl);
+    const offlineMinutes = Number(tgForm.nodeOfflineMinutes);
+
+    if (tokenTrimmed && !TG_TOKEN_REGEX.test(tokenTrimmed)) {
+      toast.error('Bot Token 格式不正确（示例：123456789:AA...）');
+      return;
+    }
+    if (tgForm.enabled) {
+      if (!tokenTrimmed && !tgTokenConfigured) {
+        toast.error('开启 Telegram Bot 时必须填写 Bot Token');
+        return;
+      }
+      if (!TG_CHAT_ID_REGEX.test(adminChatIdTrimmed)) {
+        toast.error('请填写有效的管理员 Chat ID（私聊为正整数，群组/频道为负整数）');
+        return;
+      }
+      if (!normalizedBotUrl || !isValidTelegramUrl(normalizedBotUrl)) {
+        toast.error('请填写有效的 Telegram 机器人链接（以 https://t.me/ 或 tg:// 开头）');
+        return;
+      }
+    } else {
+      if (adminChatIdTrimmed && !TG_CHAT_ID_REGEX.test(adminChatIdTrimmed)) {
+        toast.error('管理员 Chat ID 格式不正确');
+        return;
+      }
+      if (normalizedBotUrl && !isValidTelegramUrl(normalizedBotUrl)) {
+        toast.error('Telegram 机器人链接必须以 https://t.me/ 或 tg:// 开头');
+        return;
+      }
+    }
+
+    if (alertChatIdTrimmed && !TG_CHAT_ID_REGEX.test(alertChatIdTrimmed)) {
+      toast.error('告警通知目标 Chat ID 格式不正确');
+      return;
+    }
+    if (tgForm.enabled && tgForm.nodeAlertEnabled) {
+      if (!Number.isInteger(offlineMinutes) || offlineMinutes < 1 || offlineMinutes > 1440) {
+        toast.error('离线告警阈值必须为 1 到 1440 之间的整数（分钟）');
+        return;
+      }
+    }
+
+    const cleanedChannels: TelegramChannel[] = [];
+    const seenUrls = new Set<string>();
+    for (let i = 0; i < tgForm.channels.length; i++) {
+      const name = tgForm.channels[i].name.trim();
+      const url = normalizeTelegramUrl(tgForm.channels[i].url);
+      if (!name && !url) continue;
+      if (!name || name.length > 40) {
+        toast.error(`第 ${i + 1} 条官方频道名称需为 1–40 个字符`);
+        return;
+      }
+      if (!url || !isValidTelegramUrl(url)) {
+        toast.error(`第 ${i + 1} 条官方频道链接必须以 https://t.me/ 或 tg:// 开头`);
+        return;
+      }
+      if (seenUrls.has(url)) {
+        toast.error(`官方频道链接重复：${url}`);
+        return;
+      }
+      seenUrls.add(url);
+      cleanedChannels.push({ name, url });
+    }
+    if (cleanedChannels.length > 20) {
+      toast.error('官方频道最多支持配置 20 条');
+      return;
+    }
+
+    tgSaveInFlight.current = true;
+    setTgSaving(true);
+    try {
+      const payload = {
+        enabled: tgForm.enabled,
+        ...(tokenTrimmed ? { botToken: tokenTrimmed } : {}),
+        botUrl: normalizedBotUrl,
+        adminChatId: adminChatIdTrimmed,
+        alertChatId: alertChatIdTrimmed,
+        nodeAlertEnabled: tgForm.nodeAlertEnabled,
+        nodeOfflineMinutes: Number.isInteger(offlineMinutes) && offlineMinutes >= 1 ? offlineMinutes : 5,
+        channels: cleanedChannels,
+      };
+      const res = await updateTelegramAdminConfig(payload);
+      if (res.code === 0) {
+        toast.success('Telegram Bot 配置已保存');
+        const nextSnapshot: TelegramFormState = {
+          enabled: tgForm.enabled,
+          botToken: '',
+          botUrl: normalizedBotUrl,
+          adminChatId: adminChatIdTrimmed,
+          alertChatId: alertChatIdTrimmed,
+          nodeAlertEnabled: tgForm.nodeAlertEnabled,
+          nodeOfflineMinutes: String(payload.nodeOfflineMinutes),
+          channels: cleanedChannels,
+        };
+        setTgForm(nextSnapshot);
+        setTgOriginal(JSON.parse(JSON.stringify(nextSnapshot)));
+        await loadTelegramConfig();
+        window.dispatchEvent(new CustomEvent('configUpdated', {
+          detail: { changedKeys: ['telegram'] },
+        }));
+      } else {
+        toast.error(res.msg || '保存 Telegram Bot 配置失败');
+      }
+    } catch {
+      toast.error('保存 Telegram Bot 配置出错，请重试');
+    } finally {
+      tgSaveInFlight.current = false;
+      setTgSaving(false);
+    }
+  };
+
+  const handleTestTelegram = async (target: 'admin' | 'alert') => {
+    if (tgHasChanges) {
+      toast.error('请先保存当前修改后再发送测试消息');
+      return;
+    }
+    setTgTesting(target);
+    try {
+      const res = await testTelegramNotification(target);
+      if (res.code === 0) {
+        toast.success(typeof res.data === 'string' && res.data ? res.data : '测试消息发送成功');
+      } else {
+        toast.error(res.msg || '测试消息发送失败');
+      }
+    } catch {
+      toast.error('测试消息发送失败，请重试');
+    } finally {
+      setTgTesting(null);
     }
   };
 
@@ -387,6 +615,324 @@ export default function ConfigPage() {
             </CardBody>
           </Card>
         )}
+
+        {/* Telegram Bot 设置 */}
+        <Card className="mt-6 shadow-md">
+          <CardHeader className="pb-4">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 w-full">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-lg bg-sky-100 dark:bg-sky-500/20 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0">
+                  <TelegramIcon className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-xl font-semibold">Telegram Bot 设置</h2>
+                    <Chip size="sm" variant="flat" color={tgForm.enabled ? 'success' : 'default'}>
+                      {tgForm.enabled ? '已启用' : '已关闭'}
+                    </Chip>
+                  </div>
+                  <p className="text-sm text-gray-600 dark:text-gray-400">
+                    配置只读查询机器人、节点长时间掉线告警及官方 Telegram 频道入口
+                  </p>
+                </div>
+              </div>
+            </div>
+          </CardHeader>
+
+          <Divider />
+
+          <CardBody className="space-y-6 pt-6">
+            {/* 总开关 */}
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <div className="text-sm font-medium text-gray-700 dark:text-gray-300">启用 Telegram Bot</div>
+                <p className="text-xs text-gray-500 dark:text-gray-400">
+                  开启后启动机器人轮询并在普通用户侧展示 Telegram Bot 绑定入口；关闭时完全停止外网请求并隐藏用户菜单
+                </p>
+              </div>
+              <Switch
+                isSelected={tgForm.enabled}
+                onValueChange={(checked) => setTgForm(prev => ({ ...prev, enabled: checked }))}
+                color="primary"
+                size="md"
+              >
+                <span className="text-sm text-gray-700 dark:text-gray-300">
+                  {tgForm.enabled ? '已启用' : '已禁用'}
+                </span>
+              </Switch>
+            </div>
+
+            {tgForm.enabled && (
+              <>
+                <Divider />
+
+                {/* Bot Token */}
+                <div className="space-y-2">
+                  <div className="flex flex-col gap-1">
+                    <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Bot Token</label>
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      从 @BotFather 获取的机器人 Token，后端将使用 AES-256-GCM 加密存储
+                    </p>
+                  </div>
+                  <Input
+                    type={tgShowToken ? 'text' : 'password'}
+                    value={tgForm.botToken}
+                    onChange={(e) => setTgForm(prev => ({ ...prev, botToken: e.target.value }))}
+                    placeholder={
+                      tgTokenConfigured
+                        ? `已配置（${tgTokenMask}），留空则保持不变`
+                        : '请输入 Bot Token，如 123456789:AA...'
+                    }
+                    variant="bordered"
+                    endContent={
+                      <button
+                        type="button"
+                        onClick={() => setTgShowToken(prev => !prev)}
+                        className="text-xs text-default-500 hover:text-foreground px-1 shrink-0"
+                      >
+                        {tgShowToken ? '隐藏' : '显示'}
+                      </button>
+                    }
+                  />
+                </div>
+
+                {/* 管理员 Chat ID 与机器人链接 */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+                  <div className="space-y-2">
+                    <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">管理员 Chat ID</label>
+                    <Input
+                      value={tgForm.adminChatId}
+                      onChange={(e) => setTgForm(prev => ({ ...prev, adminChatId: e.target.value }))}
+                      placeholder="例如 123456789 或 -1001234567890"
+                      variant="bordered"
+                      className="font-mono"
+                    />
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      支持个人私聊 ID（正整数）或群组 ID（负整数，群内仅群主与群管理员可触发查询）
+                    </p>
+                  </div>
+
+                  <div className="space-y-2">
+                    <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Telegram 机器人链接</label>
+                    <Input
+                      value={tgForm.botUrl}
+                      onChange={(e) => setTgForm(prev => ({ ...prev, botUrl: e.target.value }))}
+                      placeholder="https://t.me/your_bot"
+                      variant="bordered"
+                    />
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      用户端将展示此链接用于跳转打开或一键绑定（仅支持 t.me / tg://）
+                    </p>
+                  </div>
+                </div>
+
+                <Divider />
+
+                {/* 节点监控通知区块 */}
+                <div className="space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                    <div>
+                      <div className="text-sm font-medium text-gray-700 dark:text-gray-300">节点离线监控通知</div>
+                      <p className="text-xs text-gray-500 dark:text-gray-400">
+                        节点持续离线超过指定时间后自动发送告警，恢复稳定在线后推送恢复通知
+                      </p>
+                    </div>
+                    <Switch
+                      isSelected={tgForm.nodeAlertEnabled}
+                      onValueChange={(checked) => setTgForm(prev => ({ ...prev, nodeAlertEnabled: checked }))}
+                      color="primary"
+                      size="md"
+                    >
+                      <span className="text-sm text-gray-700 dark:text-gray-300">
+                        {tgForm.nodeAlertEnabled ? '已启用' : '已禁用'}
+                      </span>
+                    </Switch>
+                  </div>
+
+                  {tgForm.nodeAlertEnabled && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start rounded-xl border border-divider bg-default-50 dark:bg-default-100/40 p-4">
+                      <div className="space-y-2">
+                        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">离线告警阈值（分钟）</label>
+                        <Input
+                          type="number"
+                          min={1}
+                          max={1440}
+                          value={tgForm.nodeOfflineMinutes}
+                          onChange={(e) => setTgForm(prev => ({ ...prev, nodeOfflineMinutes: e.target.value }))}
+                          placeholder="5"
+                          variant="bordered"
+                        />
+                        <p className="text-xs text-gray-500 dark:text-gray-400">
+                          节点持续离线超过此时长后推送告警（范围 1–1440 分钟）
+                        </p>
+                      </div>
+
+                      <div className="space-y-2">
+                        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">告警通知目标 Chat ID（可选）</label>
+                        <Input
+                          value={tgForm.alertChatId}
+                          onChange={(e) => setTgForm(prev => ({ ...prev, alertChatId: e.target.value }))}
+                          placeholder="留空复用管理员 Chat ID"
+                          variant="bordered"
+                          className="font-mono"
+                        />
+                        <p className="text-xs text-gray-500 dark:text-gray-400">
+                          留空则发送至上方管理员 Chat ID；可填群组或频道 ID（如 -100...，需先将机器人设为管理员）
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <Divider />
+
+                {/* 官方 Telegram 频道配置 */}
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-medium text-gray-700 dark:text-gray-300">
+                        官方 Telegram 频道配置
+                        <span className="ml-2 text-xs text-default-500 font-normal">
+                          ({tgForm.channels.length} / 20)
+                        </span>
+                      </div>
+                      <p className="text-xs text-gray-500 dark:text-gray-400">
+                        开启后普通用户在「Telegram Bot」页可查看并点击加入；未配置任何频道时用户端不展示该板块
+                      </p>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="flat"
+                      color="primary"
+                      isDisabled={tgForm.channels.length >= 20}
+                      onPress={() =>
+                        setTgForm(prev => ({
+                          ...prev,
+                          channels: [...prev.channels, { name: '', url: '' }],
+                        }))
+                      }
+                    >
+                      + 添加频道
+                    </Button>
+                  </div>
+
+                  {tgForm.channels.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-divider px-4 py-4 text-xs text-default-500 text-center">
+                      暂未配置官方频道，可点击右上角「+ 添加频道」添加公告频道或交流群
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {tgForm.channels.map((channel, index) => (
+                        <div
+                          key={index}
+                          className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 rounded-xl border border-divider bg-default-50 dark:bg-default-100/40 p-3"
+                        >
+                          <Input
+                            size="sm"
+                            variant="bordered"
+                            aria-label={`第 ${index + 1} 个频道名称`}
+                            placeholder="频道名称，如 官方公告频道"
+                            value={channel.name}
+                            onChange={(e) =>
+                              setTgForm(prev => ({
+                                ...prev,
+                                channels: prev.channels.map((item, i) =>
+                                  i === index ? { ...item, name: e.target.value } : item
+                                ),
+                              }))
+                            }
+                            className="sm:w-1/3"
+                          />
+                          <Input
+                            size="sm"
+                            variant="bordered"
+                            aria-label={`第 ${index + 1} 个频道链接`}
+                            placeholder="https://t.me/your_channel"
+                            value={channel.url}
+                            onChange={(e) =>
+                              setTgForm(prev => ({
+                                ...prev,
+                                channels: prev.channels.map((item, i) =>
+                                  i === index ? { ...item, url: e.target.value } : item
+                                ),
+                              }))
+                            }
+                            className="sm:flex-1"
+                          />
+                          <Button
+                            size="sm"
+                            color="danger"
+                            variant="flat"
+                            className="shrink-0"
+                            onPress={() =>
+                              setTgForm(prev => ({
+                                ...prev,
+                                channels: prev.channels.filter((_, i) => i !== index),
+                              }))
+                            }
+                          >
+                            删除
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
+            <Divider />
+
+            {/* 底部操作栏 */}
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                {tgForm.enabled && (
+                  <>
+                    <Button
+                      size="sm"
+                      variant="flat"
+                      color="secondary"
+                      isLoading={tgTesting === 'admin'}
+                      isDisabled={tgTesting !== null}
+                      onPress={() => void handleTestTelegram('admin')}
+                    >
+                      {tgForm.nodeAlertEnabled && tgForm.alertChatId.trim() ? '测试管理员通知' : '发送测试消息'}
+                    </Button>
+                    {tgForm.nodeAlertEnabled && tgForm.alertChatId.trim() && (
+                      <Button
+                        size="sm"
+                        variant="flat"
+                        color="warning"
+                        isLoading={tgTesting === 'alert'}
+                        isDisabled={tgTesting !== null}
+                        onPress={() => void handleTestTelegram('alert')}
+                      >
+                        测试告警目标
+                      </Button>
+                    )}
+                  </>
+                )}
+              </div>
+
+              <div className="flex items-center gap-3 justify-end">
+                {tgHasChanges && (
+                  <span className="text-xs text-warning-600 dark:text-warning-400">
+                    Telegram 配置有未保存修改
+                  </span>
+                )}
+                <Button
+                  color="primary"
+                  startContent={<SaveIcon className="w-4 h-4" />}
+                  onPress={() => void handleSaveTelegram()}
+                  isLoading={tgSaving}
+                  isDisabled={tgSaving || !tgHasChanges}
+                >
+                  {tgSaving ? '保存中...' : '保存 Telegram 配置'}
+                </Button>
+              </div>
+            </div>
+          </CardBody>
+        </Card>
       </div>
     
   );

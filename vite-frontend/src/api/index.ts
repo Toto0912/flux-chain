@@ -109,3 +109,58 @@ export const createForwardChain = (data: any) => Network.post("/forward-chain/cr
 export const updateForwardChain = (data: any) => Network.post("/forward-chain/update", data);
 export const deleteForwardChain = (id: number) => Network.post("/forward-chain/delete", { id });
 export const setForwardChainStatus = (id: number, status: number) => Network.post("/forward-chain/set-status", { id, status });
+
+// Telegram Bot 相关接口
+export interface TelegramChannel {
+  name: string;
+  url: string;
+}
+
+export interface TelegramAdminConfig {
+  enabled: boolean;
+  tokenConfigured: boolean;
+  botTokenMask: string;
+  botUsername: string;
+  botUrl: string;
+  adminChatId: string;
+  alertChatId: string;
+  nodeAlertEnabled: boolean;
+  nodeOfflineMinutes: number;
+  channels: TelegramChannel[];
+}
+
+export interface TelegramAdminConfigUpdate {
+  enabled: boolean;
+  botToken?: string;
+  botUrl: string;
+  adminChatId: string;
+  alertChatId?: string;
+  nodeAlertEnabled: boolean;
+  nodeOfflineMinutes: number;
+  channels: TelegramChannel[];
+}
+
+export interface TelegramUserStatus {
+  enabled: boolean;
+  visibleToUser?: boolean;
+  botUrl?: string;
+  botUsername?: string;
+  bound?: boolean;
+  chatId?: string;
+  boundTime?: number;
+  channels?: TelegramChannel[];
+}
+
+export interface TelegramBindCodeResponse {
+  code: string;
+  deepLink?: string;
+  expiresInSeconds: number;
+}
+
+export const getTelegramAdminConfig = () => Network.post<TelegramAdminConfig>("/telegram/admin/config");
+export const updateTelegramAdminConfig = (data: TelegramAdminConfigUpdate) => Network.post("/telegram/admin/config/update", data);
+export const testTelegramNotification = (target: "admin" | "alert" = "admin") => Network.post("/telegram/admin/test", { target });
+export const getTelegramStatus = () => Network.post<TelegramUserStatus>("/telegram/status");
+export const createTelegramBindCode = () => Network.post<TelegramBindCodeResponse>("/telegram/bind-code");
+export const bindTelegramChatId = (chatId: string) => Network.post("/telegram/bind", { chatId });
+export const unbindTelegram = () => Network.post("/telegram/unbind");

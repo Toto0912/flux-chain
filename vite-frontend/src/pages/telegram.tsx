@@ -1,0 +1,494 @@
+import { useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { Button } from '@heroui/button';
+import { Card, CardBody, CardHeader } from '@heroui/card';
+import { Chip } from '@heroui/chip';
+import { Divider } from '@heroui/divider';
+import { Input } from '@heroui/input';
+import { Spinner } from '@heroui/spinner';
+import toast from 'react-hot-toast';
+import {
+  bindTelegramChatId,
+  createTelegramBindCode,
+  getTelegramStatus,
+  TelegramBindCodeResponse,
+  TelegramUserStatus,
+  unbindTelegram,
+} from '@/api';
+import { isAdmin } from '@/utils/auth';
+import { writeClipboard } from '@/utils/clipboard';
+
+const CHAT_ID_PATTERN = /^[1-9]\d{4,19}$/;
+
+const TelegramLogo = ({ className }: { className?: string }) => (
+  <svg className={className} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z" />
+  </svg>
+);
+
+const isSafeTelegramUrl = (url?: string): url is string =>
+  Boolean(url && (url.startsWith('https://t.me/') || url.startsWith('tg://')));
+
+const formatCountdown = (seconds: number): string => {
+  const safe = Math.max(0, seconds);
+  const m = String(Math.floor(safe / 60)).padStart(2, '0');
+  const s = String(safe % 60).padStart(2, '0');
+  return `${m}:${s}`;
+};
+
+const formatBoundTime = (ts?: number): string => {
+  if (!ts) return '';
+  try {
+    return new Date(ts).toLocaleString('zh-CN');
+  } catch {
+    return '';
+  }
+};
+
+export default function TelegramPage() {
+  const navigate = useNavigate();
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const [status, setStatus] = useState<TelegramUserStatus | null>(null);
+
+  // 方案 B：一键绑定码 + 倒计时 + 轮询
+  const [bindCode, setBindCode] = useState<TelegramBindCodeResponse | null>(null);
+  const [secondsLeft, setSecondsLeft] = useState(0);
+  const [generatingCode, setGeneratingCode] = useState(false);
+
+  // 方案 A：手动绑定兼容入口 + 解绑
+  const [showManual, setShowManual] = useState(false);
+  const [manualChatId, setManualChatId] = useState('');
+  const [savingManual, setSavingManual] = useState(false);
+  const [unbinding, setUnbinding] = useState(false);
+
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isAdmin()) {
+      toast('管理员请在「网站配置」页底部配置 Telegram Bot');
+      navigate('/config', { replace: true });
+      return;
+    }
+    void loadStatus();
+  }, [navigate]);
+
+  const loadStatus = async (silent = false) => {
+    if (!silent) {
+      setLoading(true);
+      setFailed(false);
+    }
+    try {
+      const res = await getTelegramStatus();
+      if (!mountedRef.current) return;
+      if (res.code === 0 && res.data) {
+        setStatus(res.data);
+        if (res.data.bound) {
+          setBindCode(null);
+          setSecondsLeft(0);
+        }
+      } else if (!silent) {
+        setFailed(true);
+      }
+    } catch {
+      if (!mountedRef.current) return;
+      if (!silent) setFailed(true);
+    } finally {
+      if (!mountedRef.current) return;
+      if (!silent) setLoading(false);
+    }
+  };
+
+  // 倒计时每秒递减
+  useEffect(() => {
+    if (!bindCode || secondsLeft <= 0) return;
+    const timer = window.setInterval(() => {
+      setSecondsLeft(prev => {
+        if (prev <= 1) {
+          setBindCode(null);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [bindCode, secondsLeft > 0]);
+
+  // 绑定码有效期间每 3 秒静默轮询状态
+  useEffect(() => {
+    if (!bindCode || secondsLeft <= 0 || status?.bound) return;
+    const poll = window.setInterval(() => {
+      void loadStatus(true);
+    }, 3000);
+    return () => window.clearInterval(poll);
+  }, [bindCode, secondsLeft > 0, status?.bound]);
+
+  const handleCopy = async (text: string, label: string) => {
+    try {
+      await writeClipboard(text);
+      toast.success(`已复制${label}`);
+    } catch {
+      toast.error('复制失败');
+    }
+  };
+
+  const handleGenerateBindCode = async () => {
+    setGeneratingCode(true);
+    try {
+      const res = await createTelegramBindCode();
+      if (res.code === 0 && res.data?.code) {
+        setBindCode(res.data);
+        setSecondsLeft(res.data.expiresInSeconds || 300);
+        toast.success('已生成一次性绑定链接，请在 5 分钟内前往 Telegram 完成绑定');
+      } else {
+        toast.error(res.msg || '生成绑定链接失败');
+      }
+    } catch {
+      toast.error('生成绑定链接失败，请重试');
+    } finally {
+      setGeneratingCode(false);
+    }
+  };
+
+  const handleManualBind = async () => {
+    const trimmed = manualChatId.trim();
+    if (!CHAT_ID_PATTERN.test(trimmed)) {
+      toast.error('请输入有效的私聊 Chat ID（5–20 位正整数）');
+      return;
+    }
+    setSavingManual(true);
+    try {
+      const res = await bindTelegramChatId(trimmed);
+      if (res.code === 0) {
+        toast.success(typeof res.data === 'string' && res.data ? res.data : 'Chat ID 绑定成功');
+        setManualChatId('');
+        setShowManual(false);
+        await loadStatus(true);
+      } else {
+        toast.error(res.msg || '绑定失败');
+      }
+    } catch {
+      toast.error('绑定失败，请重试');
+    } finally {
+      setSavingManual(false);
+    }
+  };
+
+  const handleUnbind = async () => {
+    if (!window.confirm('解除绑定后，该 Telegram 账号将立即失去查询面板数据的权限。确定继续？')) {
+      return;
+    }
+    setUnbinding(true);
+    try {
+      const res = await unbindTelegram();
+      if (res.code === 0) {
+        toast.success('已解除 Telegram 绑定');
+        setBindCode(null);
+        setSecondsLeft(0);
+        await loadStatus(true);
+      } else {
+        toast.error(res.msg || '解除绑定失败');
+      }
+    } catch {
+      toast.error('解除绑定失败，请重试');
+    } finally {
+      setUnbinding(false);
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center min-h-[400px]">
+        <Spinner size="lg" label="加载 Telegram 状态中..." />
+      </div>
+    );
+  }
+
+  if (failed) {
+    return (
+      <div className="p-6 max-w-4xl mx-auto">
+        <Card className="border border-divider shadow-sm">
+          <CardBody className="flex flex-col sm:flex-row items-center justify-between gap-4 py-6">
+            <p className="text-sm text-danger">Telegram 状态加载失败，请检查网络后重试。</p>
+            <Button size="sm" color="primary" onPress={() => void loadStatus()}>
+              重试
+            </Button>
+          </CardBody>
+        </Card>
+      </div>
+    );
+  }
+
+  if (!status?.enabled) {
+    return (
+      <div className="p-4 sm:p-6 max-w-4xl mx-auto">
+        <Card className="border border-divider shadow-sm">
+          <CardBody className="py-12 text-center space-y-2">
+            <TelegramLogo className="w-10 h-10 text-default-400 mx-auto" />
+            <h1 className="text-lg font-semibold text-foreground">管理员暂未启用 Telegram Bot 功能</h1>
+            <p className="text-sm text-default-500">如需通过 Telegram 查询个人流量或转发信息，请联系管理员开启。</p>
+          </CardBody>
+        </Card>
+      </div>
+    );
+  }
+
+  const botLink = isSafeTelegramUrl(status.botUrl)
+    ? status.botUrl
+    : status.botUsername
+      ? `https://t.me/${status.botUsername}`
+      : undefined;
+  const channels = (status.channels || []).filter(ch => isSafeTelegramUrl(ch.url));
+
+  return (
+    <div className="p-4 sm:p-6 max-w-4xl mx-auto space-y-6">
+      {/* 页面标题 */}
+      <div className="flex items-center gap-3">
+        <div className="w-10 h-10 rounded-xl bg-sky-100 dark:bg-sky-500/20 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0">
+          <TelegramLogo className="w-6 h-6" />
+        </div>
+        <div>
+          <h1 className="text-2xl font-bold text-foreground">Telegram Bot</h1>
+          <p className="text-sm text-default-500">绑定 Telegram 后，可在机器人中只读查询个人账号流量、授权隧道与转发状态</p>
+        </div>
+      </div>
+
+      {/* 卡片 1：机器人入口与绑定状态 */}
+      <Card className="shadow-md border border-divider">
+        <CardHeader className="pb-3">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 w-full">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-lg font-semibold text-foreground">绑定与机器人入口</h2>
+                <Chip
+                  size="sm"
+                  variant="flat"
+                  color={status.bound ? 'success' : 'default'}
+                >
+                  {status.bound ? '已绑定' : '未绑定'}
+                </Chip>
+                {status.bound && status.chatId && (
+                  <Chip size="sm" variant="bordered" className="font-mono">
+                    Chat ID: {status.chatId}
+                  </Chip>
+                )}
+              </div>
+              {status.bound && status.boundTime && (
+                <p className="text-xs text-default-500">绑定时间：{formatBoundTime(status.boundTime)}</p>
+              )}
+            </div>
+
+            {botLink && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <Button
+                  as="a"
+                  href={botLink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  size="sm"
+                  color="primary"
+                  variant="flat"
+                >
+                  打开 Telegram 机器人
+                </Button>
+                <Button
+                  size="sm"
+                  variant="bordered"
+                  onPress={() => void handleCopy(botLink, '机器人链接')}
+                >
+                  复制链接
+                </Button>
+              </div>
+            )}
+          </div>
+        </CardHeader>
+
+        <Divider />
+
+        <CardBody className="space-y-5 pt-5">
+          {/* 主推绑定区：方案 B 一键绑定 */}
+          <div className="space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-foreground">一键绑定（推荐）</h3>
+                <p className="text-xs text-default-500">
+                  生成 5 分钟有效的一次性安全绑定链接，跳转到 Telegram 点击 Start 后页面将自动刷新绑定状态。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <Button
+                  color="primary"
+                  size="sm"
+                  isLoading={generatingCode}
+                  onPress={() => void handleGenerateBindCode()}
+                >
+                  {status.bound ? '重新一键绑定' : '一键绑定 Telegram'}
+                </Button>
+                {status.bound && (
+                  <Button
+                    color="danger"
+                    variant="flat"
+                    size="sm"
+                    isLoading={unbinding}
+                    onPress={() => void handleUnbind()}
+                  >
+                    解除绑定
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {bindCode && (
+              <div className="rounded-xl border border-primary-200 dark:border-primary-800 bg-primary-50/60 dark:bg-primary-900/20 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="w-2 h-2 rounded-full bg-primary animate-pulse" />
+                    <span className="text-sm font-medium text-foreground">等待 Telegram 确认绑定…</span>
+                  </div>
+                  <Chip size="sm" color="warning" variant="flat" className="font-mono">
+                    剩余有效期 {formatCountdown(secondsLeft)}
+                  </Chip>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {isSafeTelegramUrl(bindCode.deepLink) && (
+                    <Button
+                      as="a"
+                      href={bindCode.deepLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      color="primary"
+                      size="sm"
+                    >
+                      打开 Telegram 完成绑定
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="flat"
+                    onPress={() => void handleCopy(`/start ${bindCode.code}`, '绑定指令')}
+                  >
+                    复制 /start 指令
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="light"
+                    onPress={() => void loadStatus(true)}
+                  >
+                    刷新状态
+                  </Button>
+                </div>
+
+                <div className="text-xs text-default-600 dark:text-default-400 space-y-1">
+                  <p>若点击上方按钮未自动触发，可打开机器人并发送以下一次性指令：</p>
+                  <code className="block w-full rounded-md bg-white/80 dark:bg-black/40 border border-divider px-3 py-2 font-mono text-xs select-all break-all">
+                    /start {bindCode.code}
+                  </code>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <Divider />
+
+          {/* 兼容绑定区：方案 A 手动输入 Chat ID */}
+          <div className="space-y-3">
+            <button
+              type="button"
+              onClick={() => setShowManual(prev => !prev)}
+              className="flex items-center justify-between w-full text-left text-sm font-medium text-default-700 hover:text-foreground transition-colors"
+            >
+              <span>手动输入 Chat ID 绑定（兼容入口）</span>
+              <span className="text-xs text-primary">{showManual ? '收起' : '展开'}</span>
+            </button>
+
+            {showManual && (
+              <div className="space-y-3 rounded-xl border border-divider bg-default-50 dark:bg-default-100/50 p-4">
+                <p className="text-xs text-default-500">
+                  仅支持个人私聊数字 Chat ID（正整数）。若无法使用一键跳转，可先通过 @userinfobot 获取您的数字 ID 后在此填写保存。
+                </p>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <Input
+                    size="sm"
+                    variant="bordered"
+                    placeholder="请输入正整数私聊 Chat ID，例如 987654321"
+                    value={manualChatId}
+                    onChange={e => setManualChatId(e.target.value)}
+                    className="flex-1 font-mono"
+                  />
+                  <Button
+                    size="sm"
+                    color="primary"
+                    variant="flat"
+                    isLoading={savingManual}
+                    onPress={() => void handleManualBind()}
+                  >
+                    保存绑定
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 只读能力说明 */}
+          <div className="rounded-lg bg-default-100 dark:bg-default-100/40 px-4 py-3 text-xs text-default-600 dark:text-default-400 leading-relaxed">
+            <span className="font-medium text-foreground">可用只读指令：</span>
+            绑定后在私聊中发送 <code className="font-mono text-primary">/start</code> 或 <code className="font-mono text-primary">/menu</code> 即可使用内联菜单，或直接发送 <code className="font-mono text-primary">/account</code>（查询个人套餐、流量与到期时间）、<code className="font-mono text-primary">/forwards</code>（查看已建转发规则）。Bot 不会执行任何修改或删除操作。
+          </div>
+        </CardBody>
+      </Card>
+
+      {/* 卡片 2：官方 Telegram 频道（条件渲染） */}
+      {channels.length > 0 && (
+        <Card className="shadow-md border border-divider">
+          <CardHeader className="pb-3">
+            <div>
+              <h2 className="text-lg font-semibold text-foreground">官方 Telegram 频道</h2>
+              <p className="text-xs text-default-500">关注官方频道或加入交流群组，及时获取通知与使用说明</p>
+            </div>
+          </CardHeader>
+          <Divider />
+          <CardBody className="pt-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {channels.map((channel, index) => (
+                <div
+                  key={`${channel.url}-${index}`}
+                  className="flex items-center justify-between gap-3 rounded-xl border border-divider bg-default-50 dark:bg-default-100/40 px-4 py-3"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-full bg-sky-100 dark:bg-sky-500/20 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0">
+                      <TelegramLogo className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-foreground truncate">{channel.name}</div>
+                      <div className="text-xs text-default-500 font-mono truncate">{channel.url}</div>
+                    </div>
+                  </div>
+                  <Button
+                    as="a"
+                    href={channel.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    size="sm"
+                    color="primary"
+                    variant="flat"
+                    className="shrink-0"
+                  >
+                    加入频道
+                  </Button>
+                </div>
+              ))}
+            </div>
+          </CardBody>
+        </Card>
+      )}
+    </div>
+  );
+}

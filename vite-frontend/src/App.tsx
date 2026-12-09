@@ -15,6 +15,7 @@ const UserPage = lazy(() => import("@/pages/user"));
 const ProfilePage = lazy(() => import("@/pages/profile"));
 const LimitPage = lazy(() => import("@/pages/limit"));
 const ConfigPage = lazy(() => import("@/pages/config"));
+const TelegramPage = lazy(() => import("@/pages/telegram"));
 const SettingsPage = lazy(() =>
   import("@/pages/settings").then((m) => ({ default: m.SettingsPage })),
 );
@@ -224,6 +225,14 @@ function App() {
         element={
           <ProtectedRoute>
             <ProfilePage />
+          </ProtectedRoute>
+        } 
+      />
+      <Route 
+        path="/telegram" 
+        element={
+          <ProtectedRoute>
+            <TelegramPage />
           </ProtectedRoute>
         } 
       />

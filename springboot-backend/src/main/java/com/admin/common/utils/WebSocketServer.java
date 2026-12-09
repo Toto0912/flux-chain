@@ -36,6 +36,9 @@ public class WebSocketServer extends TextWebSocketHandler {
     @Resource
     AccountAccess accounts;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.admin.telegram.TelegramNodeMonitorService telegramNodeMonitorService;
+
     // Only session publication and the corresponding DB write share this lock.
     private static final Object[] nodeLocks = java.util.stream.IntStream.range(0, 64)
             .mapToObj(i -> new Object()).toArray(Object[]::new);
@@ -206,7 +209,9 @@ public class WebSocketServer extends TextWebSocketHandler {
             synchronized (nodeLock(id)) {
                 com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Node> update =
                         new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<>();
-                update.eq("id", id).eq("secret", session.getAttributes().get("nodeSecret")).set("status", 1);
+                update.eq("id", id).eq("secret", session.getAttributes().get("nodeSecret"))
+                        .set("status", 1)
+                        .set("last_online_time", System.currentTimeMillis());
                 Object version = session.getAttributes().get("nodeVersion");
                 if (version != null) update.set("version", version);
                 for (String key : new String[]{"http", "tls", "socks"}) {
@@ -223,6 +228,9 @@ public class WebSocketServer extends TextWebSocketHandler {
             if (!installed) close(session);
             if (previous != null && previous != session) {cancelRequests(previous);close(previous);}
         }
+        if (installed && telegramNodeMonitorService != null) {
+            telegramNodeMonitorService.onNodeOnline(id);
+        }
     }
 
     @Override
@@ -231,15 +239,20 @@ public class WebSocketServer extends TextWebSocketHandler {
         if(feed!=null)feed.stop();
         if (activeSessions.remove(session) || !"1".equals(session.getAttributes().get("type"))) return;
         Long id = (Long) session.getAttributes().get("id");
+        boolean removed = false;
         try {
             synchronized (nodeLock(id)) {
                 if(nodeSessions.remove(id,session)){
                     nodeService.update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<Node>()
-                            .eq("id",id).set("status",0));
+                            .eq("id",id).set("status",0).set("last_offline_time", System.currentTimeMillis()));
                     broadcast(id,"status",0,null);
+                    removed = true;
                 }
             }
         } finally {cancelRequests(session);}
+        if (removed && telegramNodeMonitorService != null) {
+            telegramNodeMonitorService.onNodeOffline(id);
+        }
     }
 
     private void broadcast(Long id, String kind, Object data, WebSocketSession source) {

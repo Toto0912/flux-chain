@@ -61,5 +61,9 @@ public class User extends BaseEntity {
 
     private Long flowResetTime;
 
+    private String telegramChatId;
+
+    private Long telegramBoundTime;
+
 
 }

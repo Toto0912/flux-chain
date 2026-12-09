@@ -28,6 +28,10 @@ public class Node extends BaseEntity {
 
     private String version;
 
+    private Long lastOnlineTime;
+
+    private Long lastOfflineTime;
+
     private Integer portSta;
 
     private Integer portEnd;

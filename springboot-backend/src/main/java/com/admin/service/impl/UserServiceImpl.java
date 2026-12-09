@@ -116,6 +116,10 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
     @Resource
     private ImageCaptchaApplication application;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @Lazy
+    private com.admin.telegram.TelegramBindService telegramBindService;
+
     // ========== 公共接口实现 ==========
 
     /**
@@ -262,6 +266,9 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
         deleteUserRelatedData(id);
         statisticsFlowService.remove(new QueryWrapper<StatisticsFlow>().eq("user_id",id));
         if(!removeById(id))throw new com.admin.common.exception.ForwardValidationException(ERROR_DELETE_FAILED);
+        if (telegramBindService != null) {
+            telegramBindService.invalidateUserCodes(id);
+        }
         return R.ok(SUCCESS_DELETE_MSG);
     }
 

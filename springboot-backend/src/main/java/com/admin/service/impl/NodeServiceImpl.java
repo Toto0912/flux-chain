@@ -195,6 +195,7 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
     @javax.annotation.Resource private org.springframework.jdbc.core.JdbcTemplate db;
     @javax.annotation.Resource private com.admin.service.NodePortUsageService portUsage;
     @javax.annotation.Resource private com.admin.service.ForwardIntentService intents;
+    @org.springframework.beans.factory.annotation.Autowired(required = false) private com.admin.telegram.TelegramNodeMonitorService telegramNodeMonitorService;
 
     @Override
     @com.admin.common.annotation.SerializeNodePorts
@@ -218,6 +219,9 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
         if (result) {
             WebSocketServer.forgetNode(id, node.getSecret());
             com.admin.controller.FlowController.forgetSecret(node.getSecret());
+            if (telegramNodeMonitorService != null) {
+                telegramNodeMonitorService.onNodeDeleted(id);
+            }
         }
         return result ? R.ok(SUCCESS_DELETE_MSG) : R.err(ERROR_DELETE_MSG);
     }
@@ -432,7 +436,7 @@ public class NodeServiceImpl extends ServiceImpl<NodeMapper, Node> implements No
         StringBuilder command = new StringBuilder();
         
         // 固定发布版本，自动获取 FluxChain 修改版节点；参数始终经过 shell 转义。
-        command.append("curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.1.9/install.sh -o install.sh && bash ./install.sh");
+        command.append("curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.0-rc.1/install.sh -o install.sh && bash ./install.sh");
         
         // 处理服务器地址，如果是IPv6需要添加方括号
         String processedServerAddr = processServerAddress(viteConfig.getValue());
