@@ -5,9 +5,11 @@ import com.admin.common.aop.LogAnnotation;
 import com.admin.common.lang.R;
 import com.admin.telegram.TelegramBindService;
 import com.admin.telegram.TelegramConfigService;
+import com.admin.telegram.TelegramUserNotifyService;
 import com.admin.telegram.dto.TelegramAdminConfigUpdateRequest;
 import com.admin.telegram.dto.TelegramBindRequest;
 import com.admin.telegram.dto.TelegramTestRequest;
+import com.admin.telegram.dto.TelegramUserNotifyUpdateRequest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -27,6 +29,9 @@ public class TelegramController {
 
     @Autowired
     private TelegramBindService telegramBindService;
+
+    @Autowired
+    private TelegramUserNotifyService telegramUserNotifyService;
 
     @RequireRole
     @LogAnnotation
@@ -93,6 +98,29 @@ public class TelegramController {
             return R.err(401, "未登录或token已过期");
         }
         return telegramBindService.unbind(userId, roleId);
+    }
+
+    @LogAnnotation
+    @PostMapping("/notify/update")
+    public R updateUserNotify(@RequestBody(required = false) TelegramUserNotifyUpdateRequest req,
+                              HttpServletRequest request) {
+        Long userId = readUserId(request);
+        Integer roleId = readRoleId(request);
+        if (userId == null || roleId == null) {
+            return R.err(401, "未登录或token已过期");
+        }
+        return telegramUserNotifyService.updateNotifySettings(userId, roleId, req);
+    }
+
+    @LogAnnotation
+    @PostMapping("/notify/test")
+    public R testUserNotify(HttpServletRequest request) {
+        Long userId = readUserId(request);
+        Integer roleId = readRoleId(request);
+        if (userId == null || roleId == null) {
+            return R.err(401, "未登录或token已过期");
+        }
+        return telegramUserNotifyService.sendTestNotification(userId, roleId);
     }
 
     private static Long readUserId(HttpServletRequest request) {

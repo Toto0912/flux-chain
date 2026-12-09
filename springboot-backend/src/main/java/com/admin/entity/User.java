@@ -65,5 +65,11 @@ public class User extends BaseEntity {
 
     private Long telegramBoundTime;
 
+    private Boolean telegramNotifyEnabled;
+
+    private Integer telegramNotifyExpireDays;
+
+    private Integer telegramNotifyRemainFlowGb;
+
 
 }

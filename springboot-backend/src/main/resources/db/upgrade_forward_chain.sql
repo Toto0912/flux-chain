@@ -230,3 +230,22 @@ PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='node' AND column_name='last_offline_time'),
   'SELECT 1', 'ALTER TABLE `node` ADD COLUMN `last_offline_time` bigint NULL');
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+-- 用户到期与剩余流量 Telegram 提醒配置及去重日志
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='user' AND column_name='telegram_notify_enabled'),
+  'SELECT 1', 'ALTER TABLE `user` ADD COLUMN `telegram_notify_enabled` tinyint(1) NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='user' AND column_name='telegram_notify_expire_days'),
+  'SELECT 1', 'ALTER TABLE `user` ADD COLUMN `telegram_notify_expire_days` int(10) NOT NULL DEFAULT 3');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='user' AND column_name='telegram_notify_remain_flow_gb'),
+  'SELECT 1', 'ALTER TABLE `user` ADD COLUMN `telegram_notify_remain_flow_gb` int(10) NOT NULL DEFAULT 5');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+CREATE TABLE IF NOT EXISTS `telegram_user_alert_log` (
+  `alert_key` varchar(128) NOT NULL,
+  `last_sent_time` bigint NOT NULL,
+  PRIMARY KEY (`alert_key`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

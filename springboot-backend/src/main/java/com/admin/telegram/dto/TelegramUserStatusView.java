@@ -15,5 +15,8 @@ public class TelegramUserStatusView {
     private Boolean bound;
     private String chatId;
     private Long boundTime;
+    private Boolean notifyEnabled;
+    private Integer notifyExpireDays;
+    private Integer notifyRemainFlowGb;
     private List<TelegramChannelDto> channels;
 }

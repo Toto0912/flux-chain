@@ -120,6 +120,10 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
     @Lazy
     private com.admin.telegram.TelegramBindService telegramBindService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @Lazy
+    private com.admin.telegram.TelegramUserNotifyService telegramUserNotifyService;
+
     // ========== 公共接口实现 ==========
 
     /**
@@ -268,6 +272,9 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
         if(!removeById(id))throw new com.admin.common.exception.ForwardValidationException(ERROR_DELETE_FAILED);
         if (telegramBindService != null) {
             telegramBindService.invalidateUserCodes(id);
+        }
+        if (telegramUserNotifyService != null) {
+            telegramUserNotifyService.clearUserAlertLogs(id);
         }
         return R.ok(SUCCESS_DELETE_MSG);
     }

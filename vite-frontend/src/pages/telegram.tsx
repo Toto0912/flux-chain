@@ -6,6 +6,7 @@ import { Chip } from '@heroui/chip';
 import { Divider } from '@heroui/divider';
 import { Input } from '@heroui/input';
 import { Spinner } from '@heroui/spinner';
+import { Switch } from '@heroui/switch';
 import toast from 'react-hot-toast';
 import {
   bindTelegramChatId,
@@ -13,7 +14,9 @@ import {
   getTelegramStatus,
   TelegramBindCodeResponse,
   TelegramUserStatus,
+  testTelegramUserNotify,
   unbindTelegram,
+  updateTelegramUserNotify,
 } from '@/api';
 import { isAdmin } from '@/utils/auth';
 import { writeClipboard } from '@/utils/clipboard';
@@ -62,6 +65,26 @@ export default function TelegramPage() {
   const [savingManual, setSavingManual] = useState(false);
   const [unbinding, setUnbinding] = useState(false);
 
+  // 通知与提醒配置
+  const [notifyForm, setNotifyForm] = useState({
+    enabled: false,
+    expireDays: '3',
+    remainFlowGb: '5',
+  });
+  const [notifyOriginal, setNotifyOriginal] = useState({
+    enabled: false,
+    expireDays: '3',
+    remainFlowGb: '5',
+  });
+  const [savingNotify, setSavingNotify] = useState(false);
+  const [testingNotify, setTestingNotify] = useState(false);
+  const notifyInitializedRef = useRef(false);
+
+  const notifyHasChanges =
+    notifyForm.enabled !== notifyOriginal.enabled ||
+    notifyForm.expireDays !== notifyOriginal.expireDays ||
+    notifyForm.remainFlowGb !== notifyOriginal.remainFlowGb;
+
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -93,6 +116,16 @@ export default function TelegramPage() {
         if (res.data.bound) {
           setBindCode(null);
           setSecondsLeft(0);
+        }
+        const snapshot = {
+          enabled: Boolean(res.data.notifyEnabled),
+          expireDays: String(res.data.notifyExpireDays ?? 3),
+          remainFlowGb: String(res.data.notifyRemainFlowGb ?? 5),
+        };
+        if (!silent || !notifyInitializedRef.current) {
+          setNotifyForm(snapshot);
+          setNotifyOriginal(snapshot);
+          notifyInitializedRef.current = true;
         }
       } else if (!silent) {
         setFailed(true);
@@ -200,6 +233,71 @@ export default function TelegramPage() {
       toast.error('解除绑定失败，请重试');
     } finally {
       setUnbinding(false);
+    }
+  };
+
+  const handleSaveNotify = async () => {
+    if (savingNotify || !notifyHasChanges) return;
+    const expireDays = Number(notifyForm.expireDays);
+    const remainFlowGb = Number(notifyForm.remainFlowGb);
+
+    if (notifyForm.enabled) {
+      if (!Number.isInteger(expireDays) || expireDays < 1 || expireDays > 365) {
+        toast.error('到期时间提醒阈值必须为 1 到 365 之间的整数（天）');
+        return;
+      }
+      if (!Number.isInteger(remainFlowGb) || remainFlowGb < 1 || remainFlowGb > 10000) {
+        toast.error('剩余流量提醒阈值必须为 1 到 10000 之间的整数（GB）');
+        return;
+      }
+    }
+
+    const payload = {
+      notifyEnabled: notifyForm.enabled,
+      notifyExpireDays: Number.isInteger(expireDays) && expireDays >= 1 ? expireDays : 3,
+      notifyRemainFlowGb: Number.isInteger(remainFlowGb) && remainFlowGb >= 1 ? remainFlowGb : 5,
+    };
+
+    setSavingNotify(true);
+    try {
+      const res = await updateTelegramUserNotify(payload);
+      if (res.code === 0) {
+        toast.success('通知与提醒设置已保存');
+        const nextSnapshot = {
+          enabled: payload.notifyEnabled,
+          expireDays: String(payload.notifyExpireDays),
+          remainFlowGb: String(payload.notifyRemainFlowGb),
+        };
+        setNotifyForm(nextSnapshot);
+        setNotifyOriginal(nextSnapshot);
+        await loadStatus(true);
+      } else {
+        toast.error(res.msg || '保存提醒设置失败');
+      }
+    } catch {
+      toast.error('保存提醒设置失败，请重试');
+    } finally {
+      setSavingNotify(false);
+    }
+  };
+
+  const handleTestNotify = async () => {
+    if (notifyHasChanges) {
+      toast.error('请先保存当前修改后再发送测试提醒');
+      return;
+    }
+    setTestingNotify(true);
+    try {
+      const res = await testTelegramUserNotify();
+      if (res.code === 0) {
+        toast.success(typeof res.data === 'string' && res.data ? res.data : '测试提醒已发送，请查看 Telegram 私聊');
+      } else {
+        toast.error(res.msg || '发送测试提醒失败');
+      }
+    } catch {
+      toast.error('发送测试提醒失败，请重试');
+    } finally {
+      setTestingNotify(false);
     }
   };
 
@@ -445,7 +543,124 @@ export default function TelegramPage() {
         </CardBody>
       </Card>
 
-      {/* 卡片 2：官方 Telegram 频道（条件渲染） */}
+      {/* 卡片 2：通知与提醒 */}
+      <Card className="shadow-md border border-divider">
+        <CardHeader className="pb-3">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 w-full">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-lg font-semibold text-foreground">通知与提醒</h2>
+                <Chip
+                  size="sm"
+                  variant="flat"
+                  color={notifyForm.enabled ? 'success' : 'default'}
+                >
+                  {notifyForm.enabled ? '已开启' : '已关闭'}
+                </Chip>
+              </div>
+              <p className="text-xs text-default-500">
+                当账号或授权隧道的剩余有效期、剩余流量低于阈值时，机器人将发送私聊提醒
+              </p>
+            </div>
+            <Switch
+              isSelected={notifyForm.enabled}
+              isDisabled={!status.bound}
+              onValueChange={(checked) => setNotifyForm(prev => ({ ...prev, enabled: checked }))}
+              color="primary"
+              size="md"
+              className="shrink-0"
+            >
+              <span className="text-sm text-default-700 dark:text-default-300">
+                {notifyForm.enabled ? '已启用' : '已关闭'}
+              </span>
+            </Switch>
+          </div>
+        </CardHeader>
+
+        <Divider />
+
+        <CardBody className="space-y-4 pt-4">
+          {!status.bound ? (
+            <div className="rounded-xl border border-dashed border-divider px-4 py-5 text-xs text-default-500 text-center">
+              请先在上方完成 Telegram 绑定，绑定后即可开启通知与提醒功能。
+            </div>
+          ) : (
+            <>
+              {notifyForm.enabled && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start rounded-xl border border-divider bg-default-50 dark:bg-default-100/40 p-4">
+                  <div className="space-y-2">
+                    <label className="block text-sm font-medium text-foreground">到期时间提醒阈值（天）</label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={365}
+                      value={notifyForm.expireDays}
+                      onChange={(e) => setNotifyForm(prev => ({ ...prev, expireDays: e.target.value }))}
+                      placeholder="3"
+                      variant="bordered"
+                    />
+                    <p className="text-xs text-default-500">
+                      账号或隧道权限剩余有效期少于该天数时发送提醒（默认 3 天，范围 1–365 天）
+                    </p>
+                  </div>
+
+                  <div className="space-y-2">
+                    <label className="block text-sm font-medium text-foreground">剩余流量提醒阈值（GB）</label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={10000}
+                      value={notifyForm.remainFlowGb}
+                      onChange={(e) => setNotifyForm(prev => ({ ...prev, remainFlowGb: e.target.value }))}
+                      placeholder="5"
+                      variant="bordered"
+                    />
+                    <p className="text-xs text-default-500">
+                      账号或隧道权限剩余流量少于该数值时发送提醒（默认 5 GB，范围 1–10000 GB）
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  {notifyForm.enabled && (
+                    <Button
+                      size="sm"
+                      variant="flat"
+                      color="secondary"
+                      isLoading={testingNotify}
+                      isDisabled={savingNotify}
+                      onPress={() => void handleTestNotify()}
+                    >
+                      测试通知与提醒
+                    </Button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-3 justify-end">
+                  {notifyHasChanges && (
+                    <span className="text-xs text-warning-600 dark:text-warning-400">
+                      提醒设置已修改，请保存
+                    </span>
+                  )}
+                  <Button
+                    size="sm"
+                    color="primary"
+                    isLoading={savingNotify}
+                    isDisabled={savingNotify || !notifyHasChanges}
+                    onPress={() => void handleSaveNotify()}
+                  >
+                    {savingNotify ? '保存中...' : '保存提醒设置'}
+                  </Button>
+                </div>
+              </div>
+            </>
+          )}
+        </CardBody>
+      </Card>
+
+      {/* 卡片 3：官方 Telegram 频道（条件渲染） */}
       {channels.length > 0 && (
         <Card className="shadow-md border border-divider">
           <CardHeader className="pb-3">

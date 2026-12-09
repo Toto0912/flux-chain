@@ -48,6 +48,10 @@ public class TelegramBindService {
     @Autowired
     private TelegramApiClient telegramApiClient;
 
+    @Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private TelegramUserNotifyService telegramUserNotifyService;
+
     private Clock clock = Clock.systemUTC();
 
     public TelegramBindService() {
@@ -99,6 +103,9 @@ public class TelegramBindService {
             view.setChatId(user.getTelegramChatId());
             view.setBoundTime(user.getTelegramBoundTime());
         }
+        view.setNotifyEnabled(Boolean.TRUE.equals(user.getTelegramNotifyEnabled()));
+        view.setNotifyExpireDays(TelegramUserNotifyService.effectiveExpireDays(user));
+        view.setNotifyRemainFlowGb(TelegramUserNotifyService.effectiveRemainFlowGb(user));
         view.setChannels(configService.parseChannels(cfg.getChannelsJson()));
         return R.ok(view);
     }
@@ -244,8 +251,12 @@ public class TelegramBindService {
         userMapper.update(null, new UpdateWrapper<User>()
                 .eq("id", userId)
                 .set("telegram_chat_id", null)
-                .set("telegram_bound_time", null));
+                .set("telegram_bound_time", null)
+                .set("telegram_notify_enabled", false));
         invalidateUserCodes(userId);
+        if (telegramUserNotifyService != null) {
+            telegramUserNotifyService.clearUserAlertLogs(userId);
+        }
         return R.ok("已解除 Telegram 绑定");
     }
 

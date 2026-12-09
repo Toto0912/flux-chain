@@ -148,7 +148,16 @@ export interface TelegramUserStatus {
   bound?: boolean;
   chatId?: string;
   boundTime?: number;
+  notifyEnabled?: boolean;
+  notifyExpireDays?: number;
+  notifyRemainFlowGb?: number;
   channels?: TelegramChannel[];
+}
+
+export interface TelegramUserNotifyUpdate {
+  notifyEnabled: boolean;
+  notifyExpireDays: number;
+  notifyRemainFlowGb: number;
 }
 
 export interface TelegramBindCodeResponse {
@@ -164,3 +173,5 @@ export const getTelegramStatus = () => Network.post<TelegramUserStatus>("/telegr
 export const createTelegramBindCode = () => Network.post<TelegramBindCodeResponse>("/telegram/bind-code");
 export const bindTelegramChatId = (chatId: string) => Network.post("/telegram/bind", { chatId });
 export const unbindTelegram = () => Network.post("/telegram/unbind");
+export const updateTelegramUserNotify = (data: TelegramUserNotifyUpdate) => Network.post("/telegram/notify/update", data);
+export const testTelegramUserNotify = () => Network.post("/telegram/notify/test");

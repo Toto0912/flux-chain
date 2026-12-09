@@ -73,6 +73,9 @@ CREATE TABLE `node` (
   `updated_time` bigint(20) DEFAULT NULL,
   `telegram_chat_id` varchar(64) NULL,
   `telegram_bound_time` bigint(20) NULL,
+  `telegram_notify_enabled` tinyint(1) NOT NULL DEFAULT 0,
+  `telegram_notify_expire_days` int(10) NOT NULL DEFAULT 3,
+  `telegram_notify_remain_flow_gb` int(10) NOT NULL DEFAULT 5,
   UNIQUE KEY `uk_user_telegram_chat_id` (`telegram_chat_id`),
   `status` int(10) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -93,6 +96,9 @@ CREATE TABLE `speed_limit` (
   `updated_time` bigint(20) DEFAULT NULL,
   `telegram_chat_id` varchar(64) NULL,
   `telegram_bound_time` bigint(20) NULL,
+  `telegram_notify_enabled` tinyint(1) NOT NULL DEFAULT 0,
+  `telegram_notify_expire_days` int(10) NOT NULL DEFAULT 3,
+  `telegram_notify_remain_flow_gb` int(10) NOT NULL DEFAULT 5,
   UNIQUE KEY `uk_user_telegram_chat_id` (`telegram_chat_id`),
   `status` int(10) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -161,6 +167,9 @@ CREATE TABLE `user` (
   `updated_time` bigint(20) DEFAULT NULL,
   `telegram_chat_id` varchar(64) NULL,
   `telegram_bound_time` bigint(20) NULL,
+  `telegram_notify_enabled` tinyint(1) NOT NULL DEFAULT 0,
+  `telegram_notify_expire_days` int(10) NOT NULL DEFAULT 3,
+  `telegram_notify_remain_flow_gb` int(10) NOT NULL DEFAULT 5,
   UNIQUE KEY `uk_user_telegram_chat_id` (`telegram_chat_id`),
   `status` int(10) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -396,4 +405,10 @@ CREATE TABLE IF NOT EXISTS `telegram_config` (
   `channels_json` longtext NULL,
   `updated_time` bigint NOT NULL DEFAULT 0,
   PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `telegram_user_alert_log` (
+  `alert_key` varchar(128) NOT NULL,
+  `last_sent_time` bigint NOT NULL,
+  PRIMARY KEY (`alert_key`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
