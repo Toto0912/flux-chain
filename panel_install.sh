@@ -105,6 +105,7 @@ fetch_release_file() {
 }
 
 prepare_local_files() (
+  local mode="${1:-install}"
   local compose_file resource staged backup name
   local -a resources=() published=()
   compose_file=$(get_docker_compose_file) || return 1
@@ -141,7 +142,9 @@ prepare_local_files() (
       fetch_release_file "fluxchain-panel-v$RELEASE_VERSION.tar.gz" "$staged/panel.tar.gz" || return 1
       for resource in docker-compose-v4.yml docker-compose-v6.yml gost.sql springboot-backend/src/main/resources/db/upgrade_forward_chain.sql; do
         if [[ "$resource" == gost.sql && -s "$SCRIPT_DIR/gost.sql" ]]; then
-          echo "保留并使用安装目录已有的 gost.sql。"
+          if [[ "$mode" == install ]]; then
+            echo "保留并使用安装目录已有的 gost.sql。"
+          fi
           continue
         fi
         mkdir -p "$staged/new/$(dirname "$resource")" || return 1
@@ -905,7 +908,7 @@ install_panel() {
     return 1
   fi
   validate_panel_network || return 1
-  prepare_local_files || return 1
+  prepare_local_files install || return 1
   get_config_params || return 1
   [[ -n "$DB_NAME" && -n "$DB_USER" && -n "$DB_PASSWORD" && -n "$JWT_SECRET" ]] || return 1
   umask 077
@@ -968,7 +971,7 @@ update_panel() {
 
   [[ -s .env ]] || { echo "更新需要原部署目录的 .env；请勿重新生成数据库凭据。" >&2; return 1; }
   validate_panel_network || return 1
-  prepare_local_files || return 1
+  prepare_local_files update || return 1
   prepare_local_images || return 1
   $DOCKER_CMD up -d --no-recreate --no-build --pull never mysql || return 1
   wait_for_database_initialization || return 1
@@ -1156,7 +1159,7 @@ uninstall_panel() {
     return 0
   fi
 
-  [[ -f docker-compose.yml ]] || prepare_local_files || return 1
+  [[ -f docker-compose.yml ]] || prepare_local_files uninstall || return 1
   echo "🛑 停止并删除容器、镜像、卷..."
   $DOCKER_CMD down --rmi all --volumes --remove-orphans || return 1
   echo "🧹 删除配置文件..."
