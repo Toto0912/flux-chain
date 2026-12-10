@@ -81,6 +81,7 @@ export default function TelegramPage() {
   const [savingNotify, setSavingNotify] = useState(false);
   const [testingNotify, setTestingNotify] = useState(false);
   const notifyInitializedRef = useRef(false);
+  const boundRef = useRef<boolean | null>(null);
 
   const notifyHasChanges =
     notifyForm.enabled !== notifyOriginal.enabled ||
@@ -105,7 +106,7 @@ export default function TelegramPage() {
     void loadStatus();
   }, [navigate]);
 
-  const loadStatus = async (silent = false) => {
+  const loadStatus = async (silent = false, syncNotify = false) => {
     if (!silent) {
       setLoading(true);
       setFailed(false);
@@ -114,17 +115,21 @@ export default function TelegramPage() {
       const res = await getTelegramStatus();
       if (!mountedRef.current) return;
       if (res.code === 0 && res.data) {
+        const prevBound = boundRef.current;
+        const isNowBound = Boolean(res.data.bound);
+        boundRef.current = isNowBound;
+
         setStatus(res.data);
-        if (res.data.bound) {
+        if (isNowBound) {
           setBindCode(null);
           setSecondsLeft(0);
         }
         const snapshot = {
-          enabled: Boolean(res.data.notifyEnabled),
-          expireDays: String(res.data.notifyExpireDays ?? 3),
-          remainFlowGb: String(res.data.notifyRemainFlowGb ?? 5),
+          enabled: isNowBound && Boolean(res.data.notifyEnabled),
+          expireDays: String(res.data.notifyExpireDays ?? DEFAULT_NOTIFY_EXPIRE_DAYS),
+          remainFlowGb: String(res.data.notifyRemainFlowGb ?? DEFAULT_NOTIFY_REMAIN_FLOW_GB),
         };
-        if (!silent || !notifyInitializedRef.current) {
+        if (!silent || syncNotify || !notifyInitializedRef.current || !isNowBound || prevBound !== isNowBound) {
           setNotifyForm(snapshot);
           setNotifyOriginal(snapshot);
           notifyInitializedRef.current = true;
@@ -205,7 +210,7 @@ export default function TelegramPage() {
         toast.success(typeof res.data === 'string' && res.data ? res.data : 'Chat ID 绑定成功');
         setManualChatId('');
         setShowManual(false);
-        await loadStatus(true);
+        await loadStatus(true, true);
       } else {
         toast.error(res.msg || '绑定失败');
       }
@@ -227,7 +232,9 @@ export default function TelegramPage() {
         toast.success('已解除 Telegram 绑定');
         setBindCode(null);
         setSecondsLeft(0);
-        await loadStatus(true);
+        setNotifyForm(prev => ({ ...prev, enabled: false }));
+        setNotifyOriginal(prev => ({ ...prev, enabled: false }));
+        await loadStatus(true, true);
       } else {
         toast.error(res.msg || '解除绑定失败');
       }
@@ -280,7 +287,7 @@ export default function TelegramPage() {
         };
         setNotifyForm(nextSnapshot);
         setNotifyOriginal(nextSnapshot);
-        await loadStatus(true);
+        await loadStatus(true, true);
       } else {
         toast.error(res.msg || '保存提醒设置失败');
       }
@@ -354,6 +361,7 @@ export default function TelegramPage() {
       ? `https://t.me/${status.botUsername}`
       : undefined;
   const channels = (status.channels || []).filter(ch => isSafeTelegramUrl(ch.url));
+  const notifySwitchOn = Boolean(status.bound && notifyForm.enabled);
 
   return (
     <div className="p-4 sm:p-6 max-w-4xl mx-auto space-y-6">
@@ -513,7 +521,7 @@ export default function TelegramPage() {
               onClick={() => setShowManual(prev => !prev)}
               className="flex items-center justify-between w-full text-left text-sm font-medium text-default-700 hover:text-foreground transition-colors"
             >
-              <span>手动输入 Chat ID 绑定（兼容入口）</span>
+              <span>手动输入 Chat ID 绑定</span>
               <span className="text-xs text-primary">{showManual ? '收起' : '展开'}</span>
             </button>
 
@@ -563,9 +571,9 @@ export default function TelegramPage() {
                 <Chip
                   size="sm"
                   variant="flat"
-                  color={notifyForm.enabled ? 'success' : 'default'}
+                  color={notifySwitchOn ? 'success' : 'default'}
                 >
-                  {notifyForm.enabled ? '已开启' : '已关闭'}
+                  {notifySwitchOn ? '已开启' : '已关闭'}
                 </Chip>
               </div>
               <p className="text-xs text-default-500">
@@ -573,7 +581,7 @@ export default function TelegramPage() {
               </p>
             </div>
             <Switch
-              isSelected={notifyForm.enabled}
+              isSelected={notifySwitchOn}
               isDisabled={!status.bound}
               onValueChange={(checked) => setNotifyForm(prev => ({ ...prev, enabled: checked }))}
               color="primary"
@@ -581,7 +589,7 @@ export default function TelegramPage() {
               className="shrink-0"
             >
               <span className="text-sm text-default-700 dark:text-default-300">
-                {notifyForm.enabled ? '已启用' : '已关闭'}
+                {notifySwitchOn ? '已启用' : '已关闭'}
               </span>
             </Switch>
           </div>
