@@ -404,10 +404,11 @@ export default function UserPage() {
 
   const handleRetrySpeed = async () => {
     const session = editSession.current;
+    if (!speedSync?.pending.length) return;
     if (!editTunnelForm || !session || session.id !== editTunnelForm.id || editTunnelLoading) return;
     setEditTunnelLoading(true);
     try {
-      const response = await retryGrantSpeed(editTunnelForm.id, speedSync?.pending.length ? speedSync.pending : undefined);
+      const response = await retryGrantSpeed(editTunnelForm.id, speedSync.pending);
       if (editSession.current !== session) return;
       if ((response.code === 0 || response.code === 1) && response.data) setSpeedSync(response.data);
       else toast.error(response.msg || '限速同步失败');
@@ -441,7 +442,7 @@ export default function UserPage() {
           setSpeedSync(response.data as GrantSpeedSync);
         } else {
           toast.success('授权配置已保存');
-          closeGrantEditor();
+          if (!speedSync?.pending.length) closeGrantEditor();
         }
         if (currentUser) {
           loadUserTunnels(currentUser.id);
@@ -1212,7 +1213,9 @@ export default function UserPage() {
             </div>}
           </ModalBody>
           <ModalFooter>
-            <Button variant="flat" isDisabled={editTunnelLoading} onPress={handleRetrySpeed}>重试已保存限速</Button>
+            {speedSync && speedSync.pending.length > 0 && (
+              <Button variant="flat" isDisabled={editTunnelLoading} onPress={handleRetrySpeed}>重试已保存限速</Button>
+            )}
             <Button onPress={closeGrantEditor}>
               取消
             </Button>
