@@ -192,7 +192,7 @@ jobs:
           version=$(cat VERSION)
           python3 scripts/check_release.py "$GITHUB_REF_NAME"
           release_notes=$(cat <<'EOF'
-          本版为 v1.2.0 预发布版，重点更新 Telegram 面板通知。
+          本次覆盖更新原 v1.2.0-rc.1 预发布版，重点更新 Telegram 面板通知。已安装早期 rc.1 的用户可重新运行面板更新以拉取同名镜像。
 
           - **个人到期与流量提醒**。账号和每条隧道授权独立提醒。默认从到期前 3 天起每 24 小时提醒一次，到期时再提醒。流量阈值设为 5 GB 时，余额达到 5 GB、2 GB 和耗尽各提醒一次；单笔跨过多档也按顺序投递。
           - **提醒恢复与去重**。限流、临时网络故障和面板重启后继续处理待发消息。修复多人同时开启提醒时偶发保存失败、全局开关期间遗漏到期终档，以及停用期间流量重置后遗漏起始提醒等问题。
@@ -204,8 +204,10 @@ jobs:
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "FluxChain v$version" --notes "$release_notes"
           fi
-          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-          if [[ "$version" == *-* || "$GITHUB_REF_NAME" == v1.2.0 ]]; then
+          # Publish the checksums after all versioned assets have been replaced.
+          gh release upload "$GITHUB_REF_NAME" dist/*.sh dist/gost-linux-* dist/*.tar.gz --clobber
+          gh release upload "$GITHUB_REF_NAME" dist/SHA256SUMS --clobber
+          if [[ "$version" == *-* ]]; then
             gh release edit "$GITHUB_REF_NAME" --notes "$release_notes" --draft=false --prerelease --latest=false
           else
             gh release edit "$GITHUB_REF_NAME" --notes "$release_notes" --draft=false --prerelease=false --latest
