@@ -245,7 +245,7 @@ public class TelegramConfigService {
         if (currentInDb == null) {
             telegramConfigMapper.insert(toSave);
         } else {
-            telegramConfigMapper.updateById(toSave);
+            telegramConfigMapper.saveAdminSettings(toSave);
         }
         cachedConfig = copyConfig(toSave);
 
@@ -276,8 +276,8 @@ public class TelegramConfigService {
             dbRow.setBotUrl("https://t.me/" + cleaned);
         }
         dbRow.setUpdatedTime(System.currentTimeMillis());
-        telegramConfigMapper.updateById(dbRow);
-        cachedConfig = copyConfig(dbRow);
+        telegramConfigMapper.saveBotIdentity(dbRow);
+        cachedConfig = null;
     }
 
     public R sendTestNotification(String target) {

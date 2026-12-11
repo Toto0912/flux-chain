@@ -5,7 +5,7 @@ TEST_TMP=$(mktemp -d)
 trap 'rm -rf -- "$TEST_TMP"' EXIT
 mkdir -p "$TEST_TMP/nodes" "$TEST_TMP/release" "$TEST_TMP/site"
 for arch in amd64 arm64; do
-  printf '#!%s\necho "FluxChain Node 1.2.0-rc.1"\n' "$BASH" > "$TEST_TMP/nodes/gost-linux-$arch"
+  printf '#!%s\necho "FluxChain Node 1.2.0"\n' "$BASH" > "$TEST_TMP/nodes/gost-linux-$arch"
 done
 python3 "$ROOT/scripts/package_release.py" --nodes "$TEST_TMP/nodes" --output "$TEST_TMP/release"
 VERSION=$(cat "$ROOT/VERSION")
@@ -25,9 +25,21 @@ prepare_local_files
 prepare_local_images
 test -s "$SCRIPT_DIR/gost.sql"
 test -s "$SCRIPT_DIR/springboot-backend/src/main/resources/db/upgrade_forward_chain.sql"
+cmp "$ROOT/springboot-backend/src/main/resources/db/rebaseline_after_rc1.sql" "$SCRIPT_DIR/springboot-backend/src/main/resources/db/rebaseline_after_rc1.sql"
 grep -q '^pull mysql backend frontend$' "$TEST_TMP/docker.calls"
 ! grep -q '^build ' "$TEST_TMP/docker.calls"
 echo 'PASS default online install downloads verified resources and pulls prebuilt images'
+# Exercise the same resource manifest in the offline installation (load mode).
+python3 "$ROOT/scripts/package_release.py" --nodes "$TEST_TMP/nodes" --output "$TEST_TMP/release" --offline
+mkdir "$TEST_TMP/offline"
+tar -xzf "$TEST_TMP/release/fluxchain-offline-amd64-v$VERSION.tar.gz" -C "$TEST_TMP/offline"
+(
+  source "$TEST_TMP/offline/panel_install.sh"
+  PANEL_IMAGE_MODE=load prepare_local_files
+  cmp "$ROOT/springboot-backend/src/main/resources/db/rebaseline_after_rc1.sql" "$SCRIPT_DIR/springboot-backend/src/main/resources/db/rebaseline_after_rc1.sql"
+)
+echo 'PASS manual recovery SQL installed byte-identically in online and offline directories'
+
 cmp "$ROOT/gost.sql" "$SCRIPT_DIR/gost.sql"
 printf '%s\n' '-- existing backup fixture; must remain byte-identical' > "$SCRIPT_DIR/gost.sql"
 cp "$SCRIPT_DIR/gost.sql" "$TEST_TMP/backup.before"
@@ -62,7 +74,7 @@ INSTALL_DIR="$TEST_TMP/node-install"
 (
   prepare_node_stage
   stage_binary
-  "$node_stage/gost.new" -V | grep -q 'FluxChain Node 1.2.0-rc.1'
+  "$node_stage/gost.new" -V | grep -q 'FluxChain Node 1.2.0'
 )
 echo 'PASS node downloads the matching architecture and validates before installation'
 

@@ -1443,6 +1443,44 @@ class ReportAccountingIntegrationTest {
         return flow.uploadFlowData(String.format("{\"n\":\"%s\",\"d\":%d,\"u\":%d}",name,d,u),null,"test-node-"+node).getStatusCodeValue();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+    void naturalExpiryPersistsBothFactsRegardlessOfOrder(boolean grantFirst) {
+        long expiry=System.currentTimeMillis()-1;
+        db.update("INSERT INTO telegram_config(id,enabled) VALUES(1,1) ON DUPLICATE KEY UPDATE enabled=1");
+        db.update("UPDATE user SET exp_time=?,telegram_chat_id='78100',telegram_notify_enabled=1 WHERE id=7810",expiry);
+        db.update("UPDATE user_tunnel SET exp_time=? WHERE id=7830",expiry);
+        var grant=grants.getById(7830);
+        if (grantFirst) pauses.expireGrant(grant,expiry);
+        pauses.expireUser(7810,expiry);
+        pauses.expireGrant(grant,expiry);
+        pauses.expireUser(7810,expiry);
+        assertEquals(2,db.queryForObject("SELECT COUNT(*) FROM telegram_reminder_state WHERE user_id=7810 AND natural_expiry=?",Integer.class,expiry));
+        assertEquals(2,db.queryForObject("SELECT COUNT(*) FROM telegram_reminder_event WHERE user_id=7810 AND stage=0 AND status='PENDING'",Integer.class));
+    }
+
+    @Test void personalStagesUsePostRolloverBalanceAndActualBilledDelta() {
+        long gib=1L<<30;
+        db.update("INSERT INTO telegram_config(id,enabled) VALUES(1,1) ON DUPLICATE KEY UPDATE enabled=1");
+        db.update("UPDATE user SET flow=6,in_flow=?,telegram_chat_id='78100',telegram_notify_enabled=1,settled_period=200001 WHERE id=7810",5*gib);
+        db.update("UPDATE user_tunnel SET flow=8,in_flow=?,settled_period=209901 WHERE id=7830",gib);
+        db.update("UPDATE tunnel SET traffic_ratio=2 WHERE id=7820");
+        String name="7840_7810_7830_tcp";
+        assertEquals(403,report(name,7803,gib,0));
+        assertEquals(200,report("fcx_91_7802",7802,gib,0));
+        assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM telegram_reminder_event WHERE user_id=7810",Integer.class));
+        assertEquals(200,report(name,7801,2*gib,0));
+        assertEquals(4*gib,db.queryForObject("SELECT in_flow FROM user WHERE id=7810",Long.class));
+        assertEquals(5*gib,db.queryForObject("SELECT in_flow FROM user_tunnel WHERE id=7830",Long.class));
+        assertEquals(3,db.queryForObject("SELECT COUNT(*) FROM telegram_reminder_event WHERE user_id=7810 AND status='PENDING'",Integer.class));
+        db.update("UPDATE user_tunnel SET settled_period=200001 WHERE id=7830");
+        assertEquals(200,report(name,7801,gib,0));
+        assertEquals(2*gib,db.queryForObject("SELECT in_flow FROM user_tunnel WHERE id=7830",Long.class));
+        assertEquals(6*gib,db.queryForObject("SELECT in_flow FROM user WHERE id=7810",Long.class));
+        assertEquals(200,report(name,7801,0,0));
+        assertEquals(3,db.queryForObject("SELECT COUNT(*) FROM telegram_reminder_event WHERE user_id=7810 AND status='PENDING'",Integer.class));
+    }
+
     @Test void confirmedReportsChargeOnlyTheirOwnerAndBothEnds() {
         String base="7840_7810_7830";
         assertEquals(200,report(base+"_tcp",7801,5,9));

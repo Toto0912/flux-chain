@@ -48,9 +48,8 @@ public class TelegramBindService {
     @Autowired
     private TelegramApiClient telegramApiClient;
 
-    @Autowired(required = false)
-    @org.springframework.context.annotation.Lazy
-    private TelegramUserNotifyService telegramUserNotifyService;
+    @Autowired
+    private TelegramReminderPlans plans;
 
     private Clock clock = Clock.systemUTC();
 
@@ -60,7 +59,8 @@ public class TelegramBindService {
     TelegramBindService(TelegramConfigService configService,
                         UserMapper userMapper,
                         TelegramApiClient telegramApiClient,
-                        Clock clock) {
+                        Clock clock, TelegramReminderPlans plans) {
+        this.plans = plans;
         this.configService = configService;
         this.userMapper = userMapper;
         this.telegramApiClient = telegramApiClient;
@@ -174,11 +174,7 @@ public class TelegramBindService {
         }
 
         try {
-            int updated = userMapper.update(null, new UpdateWrapper<User>()
-                    .eq("id", user.getId())
-                    .set("telegram_chat_id", chatId)
-                    .set("telegram_bound_time", now));
-            if (updated <= 0) {
+            if (!plans.bind(user.getId(), chatId, now)) {
                 return Optional.empty();
             }
         } catch (DuplicateKeyException e) {
@@ -187,6 +183,7 @@ public class TelegramBindService {
         }
 
         invalidateUserCodes(user.getId());
+        if (!Objects.equals(chatId,user.getTelegramChatId())) user.setTelegramNotifyEnabled(false);
         user.setTelegramChatId(chatId);
         user.setTelegramBoundTime(now);
         return Optional.of(user);
@@ -220,10 +217,7 @@ public class TelegramBindService {
 
         long now = clock.millis();
         try {
-            userMapper.update(null, new UpdateWrapper<User>()
-                    .eq("id", userId)
-                    .set("telegram_chat_id", chatId)
-                    .set("telegram_bound_time", now));
+            if (!plans.bind(userId, chatId, now)) return R.err("当前账号不存在或已停用");
         } catch (DuplicateKeyException e) {
             return R.err("该 Chat ID 已被其他账号绑定");
         }
@@ -248,15 +242,8 @@ public class TelegramBindService {
         if (roleId == 0) {
             return R.err("管理员配置请在网站配置页修改");
         }
-        userMapper.update(null, new UpdateWrapper<User>()
-                .eq("id", userId)
-                .set("telegram_chat_id", null)
-                .set("telegram_bound_time", null)
-                .set("telegram_notify_enabled", false));
+        plans.bind(userId, null, clock.millis());
         invalidateUserCodes(userId);
-        if (telegramUserNotifyService != null) {
-            telegramUserNotifyService.clearUserAlertLogs(userId);
-        }
         return R.ok("已解除 Telegram 绑定");
     }
 

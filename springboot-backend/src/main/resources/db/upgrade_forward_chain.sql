@@ -249,3 +249,57 @@ CREATE TABLE IF NOT EXISTS `telegram_user_alert_log` (
   `last_sent_time` bigint NOT NULL,
   PRIMARY KEY (`alert_key`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='telegram_config' AND column_name='notify_epoch'),
+  'SELECT 1', 'ALTER TABLE telegram_config ADD COLUMN notify_epoch BIGINT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+CREATE TABLE IF NOT EXISTS telegram_reminder_state (
+  id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  user_id BIGINT NOT NULL,
+  subject_type VARCHAR(8) NOT NULL,
+  subject_id BIGINT NOT NULL,
+  metric VARCHAR(8) NOT NULL,
+  cycle_no BIGINT NOT NULL DEFAULT 1,
+  threshold_value INT NOT NULL,
+  chat_id VARCHAR(32) NOT NULL,
+  epoch BIGINT NOT NULL,
+  expiry BIGINT NOT NULL DEFAULT 0,
+  natural_expiry BIGINT NULL,
+  next_due_at BIGINT NULL,
+  skipped INT NOT NULL DEFAULT 0,
+  UNIQUE KEY uq_reminder_subject (user_id,subject_type,subject_id,metric),
+  KEY idx_reminder_due (metric,next_due_at,id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS telegram_reminder_event (
+  id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  state_id BIGINT NOT NULL,
+  user_id BIGINT NOT NULL,
+  cycle_no BIGINT NOT NULL,
+  stage INT NOT NULL,
+  epoch BIGINT NOT NULL,
+  chat_id VARCHAR(32) NOT NULL,
+  body TEXT NOT NULL,
+  triggered_at BIGINT NOT NULL,
+  status VARCHAR(12) NOT NULL DEFAULT 'PENDING',
+  next_attempt_at BIGINT NOT NULL,
+  attempts INT NOT NULL DEFAULT 0,
+  lease_token CHAR(36) NULL,
+  lease_until BIGINT NULL,
+  message_id BIGINT NULL,
+  error_code INT NULL,
+  UNIQUE KEY uq_reminder_event (state_id,cycle_no,stage),
+  KEY idx_reminder_ready (status,next_attempt_at,id),
+  KEY idx_reminder_lease (status,lease_until,id),
+  KEY idx_reminder_user (user_id,status),
+  CONSTRAINT fk_reminder_state FOREIGN KEY (state_id) REFERENCES telegram_reminder_state(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='user' AND column_name='telegram_next_send_at'),
+  'SELECT 1', 'ALTER TABLE user ADD COLUMN telegram_next_send_at BIGINT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @ddl = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='telegram_config' AND column_name='notify_auth_failed'),
+  'SELECT 1', 'ALTER TABLE telegram_config ADD COLUMN notify_auth_failed TINYINT NOT NULL DEFAULT 0');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;

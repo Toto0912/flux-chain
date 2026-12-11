@@ -20,6 +20,7 @@ public class QuotaPauseService {
     @Resource private TunnelService tunnels;
     @Resource private UserTunnelService grants;
     @Resource private UserService users;
+    @Resource private com.admin.telegram.TelegramReminderPlans reminders;
     @Resource private BillingCycle billingCycle;
     @Resource private ForwardIntentService intents;
     @Resource private org.springframework.jdbc.core.JdbcTemplate db;
@@ -35,12 +36,14 @@ public class QuotaPauseService {
     @org.springframework.transaction.annotation.Transactional
     public void expireUser(long id, long now) {
         intents.lockOwner(id);
+        reminders.naturalExpiry(id,false,id,now);
         if (users.update(new UpdateWrapper<User>().eq("id", id).eq("status", 1).le("exp_time", now).set("status", 0))) mark(id, null);
     }
 
     @org.springframework.transaction.annotation.Transactional
     public void expireGrant(UserTunnel grant, long now) {
         intents.lockOwner(grant.getUserId());
+        reminders.naturalExpiry(grant.getUserId(),true,grant.getId(),now);
         if (grants.update(new UpdateWrapper<UserTunnel>().eq("id", grant.getId()).eq("status", 1).le("exp_time", now)
                 .set("status", 0))) mark(grant.getUserId(), grant.getTunnelId());
     }
@@ -48,11 +51,13 @@ public class QuotaPauseService {
     @org.springframework.transaction.annotation.Transactional
     public boolean saveLimits(long owner, Integer tunnel, long rowId, Number newResetDay, java.util.function.BooleanSupplier save) {
         intents.lockOwner(owner);
-        billingCycle.settle(tunnel != null, rowId, java.time.LocalDate.now(), newResetDay);
+        billingCycle.settleLocked(owner, tunnel != null, rowId, java.time.LocalDate.now(), newResetDay);
+        var before=reminders.beforeChange(owner,tunnel!=null,rowId);
         if (!save.getAsBoolean()) {
             org.springframework.transaction.interceptor.TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             return false;
         }
+        reminders.afterLimits(owner,tunnel!=null,rowId,before);
         String query = "SELECT COUNT(*) FROM " + (tunnel == null ? "user WHERE id=?" : "user_tunnel WHERE user_id=? AND tunnel_id=?")
                 + " AND (status<>1 OR exp_time<=? OR CAST(in_flow AS DECIMAL(30))+out_flow>=CAST(flow AS DECIMAL(30))*1073741824)";
         long now = System.currentTimeMillis();

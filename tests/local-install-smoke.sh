@@ -30,6 +30,7 @@ cp "$ROOT/panel_install.sh" "$ROOT/install.sh" "$ROOT/docker-compose-v4.yml" "$R
 cp "$ROOT/springboot-backend/Dockerfile" "$TEST_TMP/package/springboot-backend/"
 cp "$ROOT/vite-frontend/Dockerfile" "$TEST_TMP/package/vite-frontend/"
 cp "$ROOT/springboot-backend/src/main/resources/db/upgrade_forward_chain.sql" "$TEST_TMP/package/springboot-backend/src/main/resources/db/"
+cp "$ROOT/springboot-backend/src/main/resources/db/rebaseline_after_rc1.sql" "$TEST_TMP/package/springboot-backend/src/main/resources/db/"
 cat > "$TEST_TMP/bin/docker" <<'MOCK'
 #!/bin/bash
 printf '%s\n' "$*" >> "$TEST_TMP/docker.calls"

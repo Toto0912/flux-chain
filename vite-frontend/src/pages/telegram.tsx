@@ -88,6 +88,12 @@ export default function TelegramPage() {
     notifyForm.expireDays !== notifyOriginal.expireDays ||
     notifyForm.remainFlowGb !== notifyOriginal.remainFlowGb;
 
+  const flowThreshold = Number(notifyForm.remainFlowGb.trim() || DEFAULT_NOTIFY_REMAIN_FLOW_GB);
+  const flowStages = Number.isInteger(flowThreshold) && flowThreshold >= 1 && flowThreshold <= 10000
+    ? [...new Set([flowThreshold, Math.floor(flowThreshold / 2), 0])]
+        .map(value => value === 0 ? '耗尽' : String(value) + ' GB').join('、')
+    : '';
+
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -577,7 +583,7 @@ export default function TelegramPage() {
                 </Chip>
               </div>
               <p className="text-xs text-default-500">
-                当账号或授权隧道的剩余有效期、剩余流量低于阈值时，机器人将发送私聊提醒
+                账号和每条隧道授权分别发送私聊提醒。流量和到期时间同时达到提醒档位时，会分别发送。
               </p>
             </div>
             <Switch
@@ -618,7 +624,7 @@ export default function TelegramPage() {
                       variant="bordered"
                     />
                     <p className="text-xs text-default-500">
-                      账号或隧道权限剩余有效期少于该天数时发送提醒（留空默认 3 天，范围 1–365 天）
+                      从到期前设定天数起，每 24 小时提醒一次，到期时再提醒一次。留空默认 3 天，可填 1–365 天。
                     </p>
                   </div>
 
@@ -634,7 +640,8 @@ export default function TelegramPage() {
                       variant="bordered"
                     />
                     <p className="text-xs text-default-500">
-                      账号或隧道权限剩余流量少于该数值时发送提醒（留空默认 5 GB，范围 1–10000 GB）
+                      剩余流量达到设定值、半值（向下取整）或耗尽时提醒。留空默认 5 GB，可填 1–10000 GB。
+                      {flowStages && <span className="block">当前档位：{flowStages}</span>}
                     </p>
                   </div>
                 </div>

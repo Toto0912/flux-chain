@@ -10,7 +10,8 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
 RESOURCES = ["docker-compose-v4.yml", "docker-compose-v6.yml", "gost.sql",
-             "springboot-backend/src/main/resources/db/upgrade_forward_chain.sql"]
+             "springboot-backend/src/main/resources/db/upgrade_forward_chain.sql",
+             "springboot-backend/src/main/resources/db/rebaseline_after_rc1.sql"]
 
 def archive(path, entries):
     with path.open("wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as zipped:

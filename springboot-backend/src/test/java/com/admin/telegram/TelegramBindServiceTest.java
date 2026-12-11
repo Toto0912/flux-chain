@@ -30,6 +30,8 @@ class TelegramBindServiceTest {
     private TelegramConfig cfg;
     private User alice;
 
+    private final TelegramReminderPlans plans = mock(TelegramReminderPlans.class);
+
     @BeforeEach
     void setUp() {
         configService = mock(TelegramConfigService.class);
@@ -44,7 +46,7 @@ class TelegramBindServiceTest {
             @Override
             public Instant instant() { return Instant.ofEpochMilli(nowMillis.get()); }
         };
-        bindService = new TelegramBindService(configService, userMapper, apiClient, clock);
+        bindService = new TelegramBindService(configService, userMapper, apiClient, clock, plans);
 
         cfg = new TelegramConfig();
         cfg.setEnabled(true);
@@ -77,7 +79,7 @@ class TelegramBindServiceTest {
         // Code was consumed on attempt, so generate a fresh one
         TelegramBindCodeView view2 = (TelegramBindCodeView) bindService.createBindCode(2L, 1).getData();
         when(userMapper.selectOne(any())).thenReturn(null);
-        when(userMapper.update(isNull(), any())).thenReturn(1);
+        when(plans.bind(anyLong(), nullable(String.class), anyLong())).thenReturn(true);
 
         Optional<User> bound = bindService.consumeBindCode(view2.getCode(), "987654321");
         assertTrue(bound.isPresent());
@@ -103,7 +105,7 @@ class TelegramBindServiceTest {
         assertNotEquals(0, bindService.manualBind(2L, 1, "987654321").getCode());
 
         when(userMapper.selectOne(any())).thenReturn(null);
-        when(userMapper.update(isNull(), any())).thenReturn(1);
+        when(plans.bind(anyLong(), nullable(String.class), anyLong())).thenReturn(true);
         when(apiClient.sendMessage(anyString(), eq("987654321"), anyString(), isNull()))
                 .thenReturn(TelegramApiClient.TelegramApiResult.failure(403, 403, "Forbidden", null));
 
@@ -112,7 +114,7 @@ class TelegramBindServiceTest {
         assertTrue(saved.getData().toString().contains("Start"));
 
         // DuplicateKeyException fallback
-        when(userMapper.update(isNull(), any())).thenThrow(new DuplicateKeyException("dup"));
+        when(plans.bind(anyLong(), anyString(), anyLong())).thenThrow(new DuplicateKeyException("dup"));
         assertNotEquals(0, bindService.manualBind(2L, 1, "987654322").getCode());
     }
 
@@ -121,8 +123,8 @@ class TelegramBindServiceTest {
         assertNotEquals(0, bindService.createBindCode(1L, 0).getCode());
         assertNotEquals(0, bindService.unbind(1L, 0).getCode());
 
-        when(userMapper.update(isNull(), any())).thenReturn(1);
+        when(plans.bind(anyLong(), nullable(String.class), anyLong())).thenReturn(true);
         assertEquals(0, bindService.unbind(2L, 1).getCode());
-        verify(userMapper).update(isNull(), any());
+        verify(plans).bind(anyLong(), isNull(), anyLong());
     }
 }

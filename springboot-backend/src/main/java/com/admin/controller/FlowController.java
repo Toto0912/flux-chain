@@ -135,6 +135,8 @@ public class FlowController extends BaseController {
 
     @javax.annotation.Resource private com.admin.service.BillingCycle cycles;
 
+    @Resource private com.admin.telegram.TelegramReminderPlans reminders;
+
     private ResponseEntity<String> account(long nodeId, long id, int userId, int grantId, String protocol, FlowDto flow) {
         User owner = userService.getOne(new QueryWrapper<User>().eq("id", userId).last("FOR UPDATE"));
         Forward rule = forwardService.getOne(new QueryWrapper<Forward>().eq("id", id).last("FOR UPDATE"));
@@ -150,8 +152,8 @@ public class FlowController extends BaseController {
         if (grantId == 0 ? !grants.isEmpty() || !Objects.equals(owner.getRoleId(), 0)
                 : grant == null || !Objects.equals(grant.getId(), grantId)) return forbidden();
         var today = java.time.LocalDate.now();
-        if (cycles.settle(false, userId, today)) { owner.setInFlow(0L); owner.setOutFlow(0L); }
-        if (grant != null && cycles.settle(true, grantId, today)) { grant.setInFlow(0L); grant.setOutFlow(0L); }
+        if (cycles.settleLocked(userId, false, userId, today, null)) { owner.setInFlow(0L); owner.setOutFlow(0L); }
+        if (grant != null && cycles.settleLocked(userId, true, grantId, today, null)) { grant.setInFlow(0L); grant.setOutFlow(0L); }
         long d = charge(flow.getD(), tunnel), u = charge(flow.getU(), tunnel);
         boolean userLimited = limited(owner.getInFlow(), owner.getOutFlow(), d, u, owner.getFlow(), owner.getExpTime(), owner.getStatus());
         boolean grantLimited = grant != null && limited(grant.getInFlow(), grant.getOutFlow(), d, u, grant.getFlow(), grant.getExpTime(), grant.getStatus());
@@ -159,6 +161,16 @@ public class FlowController extends BaseController {
             requireUpdate(userService.update(increment(userId, d, u)));
             requireUpdate(forwardService.update(increment(id, d, u)));
             if (grant != null) requireUpdate(userTunnelService.update(increment(grantId, d, u)));
+        }
+        if ((d != 0 || u != 0) && owner.getRoleId()!=0 && Boolean.TRUE.equals(owner.getTelegramNotifyEnabled())
+                && owner.getTelegramChatId()!=null) {
+            var delta=java.math.BigInteger.valueOf(d).add(java.math.BigInteger.valueOf(u));
+            var before=com.admin.telegram.TelegramReminderPlans.balance(owner.getFlow(),owner.getInFlow(),owner.getOutFlow());
+            reminders.flow(userId,false,userId,before,before.subtract(delta).max(java.math.BigInteger.ZERO),false);
+            if(grant!=null) {
+                var balance=com.admin.telegram.TelegramReminderPlans.balance(grant.getFlow(),grant.getInFlow(),grant.getOutFlow());
+                reminders.flow(userId,true,grantId,balance,balance.subtract(delta).max(java.math.BigInteger.ZERO),false);
+            }
         }
         if (grant != null && (userLimited || grantLimited)) quotaPause.mark(userId, userLimited ? null : rule.getTunnelId());
         return ResponseEntity.ok("ok");

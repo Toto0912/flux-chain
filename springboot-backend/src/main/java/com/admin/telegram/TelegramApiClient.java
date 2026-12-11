@@ -27,6 +27,7 @@ public class TelegramApiClient {
     private static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(15);
 
     private final HttpClient httpClient;
+    private final String baseUrl;
 
     @Autowired
     public TelegramApiClient() {
@@ -36,7 +37,12 @@ public class TelegramApiClient {
     }
 
     TelegramApiClient(HttpClient httpClient) {
+        this(httpClient, BASE_URL);
+    }
+
+    TelegramApiClient(HttpClient httpClient, String baseUrl) {
         this.httpClient = httpClient;
+        this.baseUrl = baseUrl;
     }
 
     @Getter
@@ -200,7 +206,7 @@ public class TelegramApiClient {
         if (token == null || token.isBlank()) {
             return TelegramApiResult.failure(0, null, "Bot Token 未配置", null);
         }
-        URI uri = URI.create(BASE_URL + "/bot" + token + "/" + method);
+        URI uri = URI.create(baseUrl + "/bot" + token + "/" + method);
         HttpRequest request = HttpRequest.newBuilder(uri)
                 .timeout(timeout)
                 .header("Content-Type", "application/json; charset=UTF-8")

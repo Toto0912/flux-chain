@@ -54,10 +54,13 @@ jobs:
           DB_NAME: flux_r3
           JWT_SECRET: isolated-ci-jwt-secret-only-for-this-test
           FLUXCHAIN_INTEGRATION_TESTS: 'true'
+          FLUXCHAIN_REMINDER_TEST_DB: flux_tg_accept
         run: |
           docker run -d --name flux-ci-db -p 127.0.0.1:3306:3306 -e MYSQL_ROOT_PASSWORD=fixture-root -e MYSQL_DATABASE="$DB_NAME" -e MYSQL_USER="$DB_USER" -e MYSQL_PASSWORD="$DB_PASSWORD" mysql:5.7
           for i in {1..90}; do docker exec flux-ci-db mysql -h127.0.0.1 -u"$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" -e 'SELECT 1' >/dev/null 2>&1 && break; sleep 1; done
           docker exec -i flux-ci-db mysql -u"$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" < gost.sql
+          docker exec flux-ci-db mysql -uroot -pfixture-root -e "CREATE DATABASE flux_tg_accept; GRANT ALL ON flux_tg_accept.* TO 'fixture'@'%';"
+          docker exec -i flux-ci-db mysql -u"$DB_USER" -p"$DB_PASSWORD" "$FLUXCHAIN_REMINDER_TEST_DB" < gost.sql
           mvn -B -f springboot-backend/pom.xml test
       - name: Frontend production build
         run: |
@@ -189,12 +192,12 @@ jobs:
           version=$(cat VERSION)
           python3 scripts/check_release.py "$GITHUB_REF_NAME"
           release_notes=$(cat <<'EOF'
-          - **Telegram Bot 只读查询与权限菜单隔离（Pre-release）**：管理员可在「网站配置」启用 Telegram Bot 并配置 Token、管理员 Chat ID 与官方频道列表；普通用户在专属「Telegram Bot」页支持方案 B 一键跳转 Deep Link 绑定及方案 A 手动绑定 Chat ID，私聊仅显示 `/menu`、`/account`、`/forwards`，完全隐藏管理员指令；管理员指令（`/nodes`、`/chains`、`/users`、`/find`）仅对管理员私聊或管理员群组内的群主/管理员（`creator` / `administrator`）可见。
-          - **用户权限详情与模糊快查**：管理员在 `/users` 列表可直接点击用户名按钮查看该用户已分配的隧道权限详情（流量配额、限速、计费模式、重置日与到期时间）；新增 `/find 关键词` 支持按用户名模糊快速查询。
-          - **隐私脱敏与安全加固**：Bot 查询与监控告警消息中不再暴露任何数据库 ID，所有服务器 IP、目标 IP 及域名均自动脱敏隐藏（如 `133.5.*.*`、`ak*.*.xyz`）；未绑定/停用账号一律静默忽略。
-          - **节点离线监控与恢复通知**：支持可配置离线时长阈值（默认 5 分钟，`1~1440` 分钟）、独立告警通知目标 Chat ID、90 秒启动宽限期及 10 秒恢复防抖通知。
-          - **用户侧到期与剩余流量提醒**：已绑定 Telegram 的用户可在「Telegram Bot」页开启「通知与提醒」，配置到期时间提醒阈值（默认 3 天、范围 1–365 天）与剩余流量提醒阈值（默认 5 GB、范围 1–10000 GB），并提供「测试通知与提醒」按钮；当账号或已分配隧道权限命中阈值时合并私聊推送，并具备 24 小时去重冷却。
-          - **升级说明**：本版本为 `v1.2.0-rc.1` 预发布版本，升级面板时会自动幂等执行数据库迁移，建议提前备份数据库并保留原 `.env` 配置；节点侧如有需要可按需更新到 `v1.2.0-rc.1`。
+          本版为 v1.2.0 预发布版，重点更新 Telegram 面板通知。
+
+          - **个人到期与流量提醒**。账号和每条隧道授权独立提醒。默认从到期前 3 天起每 24 小时提醒一次，到期时再提醒。流量阈值设为 5 GB 时，余额达到 5 GB、2 GB 和耗尽各提醒一次；单笔跨过多档也按顺序投递。
+          - **提醒恢复与去重**。限流、临时网络故障和面板重启后继续处理待发消息。修复多人同时开启提醒时偶发保存失败、全局开关期间遗漏到期终档，以及停用期间流量重置后遗漏起始提醒等问题。
+          - **机器人查询与节点告警**。普通用户可绑定私聊查询账号和转发；管理员可查询节点、转发链和用户，并配置节点离线及恢复通知。
+          - **升级说明**。升级前备份数据库并保留原 .env 配置。在线和离线安装包均附带回退恢复 SQL，只有实际回退运行过原版 v1.2.0-rc.1 后再次升级才手动执行。已有 v1.1.9 或 rc.1 节点及独立 UDP 回显服务可继续使用。
           EOF
           )
           release_notes+=$'\n\n'"[安装与更新说明](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md)"
@@ -202,7 +205,7 @@ jobs:
             gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "FluxChain v$version" --notes "$release_notes"
           fi
           gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-          if [[ "$version" == *-* ]]; then
+          if [[ "$version" == *-* || "$GITHUB_REF_NAME" == v1.2.0 ]]; then
             gh release edit "$GITHUB_REF_NAME" --notes "$release_notes" --draft=false --prerelease --latest=false
           else
             gh release edit "$GITHUB_REF_NAME" --notes "$release_notes" --draft=false --prerelease=false --latest

@@ -120,9 +120,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
     @Lazy
     private com.admin.telegram.TelegramBindService telegramBindService;
 
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    @Lazy
-    private com.admin.telegram.TelegramUserNotifyService telegramUserNotifyService;
+    @javax.annotation.Resource private com.admin.telegram.TelegramReminderPlans reminders;
 
     // ========== 公共接口实现 ==========
 
@@ -273,9 +271,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
         if (telegramBindService != null) {
             telegramBindService.invalidateUserCodes(id);
         }
-        if (telegramUserNotifyService != null) {
-            telegramUserNotifyService.clearUserAlertLogs(id);
-        }
+        reminders.suspend(id, null, true);
         return R.ok(SUCCESS_DELETE_MSG);
     }
 
@@ -358,11 +354,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
 
     @Override
     public R reset(ResetFlowDto resetFlowDto) {
-        boolean updated = resetFlowDto.getType() == 1
-                ? update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<User>()
-                        .eq("id", resetFlowDto.getId()).set("in_flow", 0).set("out_flow", 0))
-                : userTunnelService.update(new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<UserTunnel>()
-                        .eq("id", resetFlowDto.getId()).set("in_flow", 0).set("out_flow", 0));
+        boolean updated = reminders.reset(resetFlowDto.getType()!=1,resetFlowDto.getId());
         return updated ? R.ok() : R.err("清零对象不存在");
     }
 

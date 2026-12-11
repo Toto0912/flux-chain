@@ -95,7 +95,7 @@ class TelegramConfigServiceTest {
         R res2 = service.updateAdminConfig(update2);
         assertEquals(0, res2.getCode());
         ArgumentCaptor<TelegramConfig> updateCaptor = ArgumentCaptor.forClass(TelegramConfig.class);
-        verify(configMapper).updateById(updateCaptor.capture());
+        verify(configMapper).saveAdminSettings(updateCaptor.capture());
         assertEquals(saved.getBotTokenEnc(), updateCaptor.getValue().getBotTokenEnc());
     }
 

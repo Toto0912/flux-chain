@@ -150,6 +150,7 @@ CREATE TABLE `tunnel` (
 --
 
 CREATE TABLE `user` (
+  telegram_next_send_at BIGINT NOT NULL DEFAULT 0,
   `id` int(10) NOT NULL,
   `user` varchar(100) NOT NULL,
   `pwd` varchar(100) NOT NULL,
@@ -392,6 +393,8 @@ CREATE TABLE IF NOT EXISTS limiter_cleanup (
 
 -- Telegram Bot 配置表（单行配置 id = 1）
 CREATE TABLE IF NOT EXISTS `telegram_config` (
+  notify_epoch BIGINT NOT NULL DEFAULT 0,
+  notify_auth_failed TINYINT NOT NULL DEFAULT 0,
   `id` int NOT NULL,
   `enabled` tinyint(1) NOT NULL DEFAULT 0,
   `bot_token_enc` varchar(512) NULL,
@@ -411,4 +414,46 @@ CREATE TABLE IF NOT EXISTS `telegram_user_alert_log` (
   `alert_key` varchar(128) NOT NULL,
   `last_sent_time` bigint NOT NULL,
   PRIMARY KEY (`alert_key`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS telegram_reminder_state (
+  id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  user_id BIGINT NOT NULL,
+  subject_type VARCHAR(8) NOT NULL,
+  subject_id BIGINT NOT NULL,
+  metric VARCHAR(8) NOT NULL,
+  cycle_no BIGINT NOT NULL DEFAULT 1,
+  threshold_value INT NOT NULL,
+  chat_id VARCHAR(32) NOT NULL,
+  epoch BIGINT NOT NULL,
+  expiry BIGINT NOT NULL DEFAULT 0,
+  natural_expiry BIGINT NULL,
+  next_due_at BIGINT NULL,
+  skipped INT NOT NULL DEFAULT 0,
+  UNIQUE KEY uq_reminder_subject (user_id,subject_type,subject_id,metric),
+  KEY idx_reminder_due (metric,next_due_at,id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS telegram_reminder_event (
+  id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  state_id BIGINT NOT NULL,
+  user_id BIGINT NOT NULL,
+  cycle_no BIGINT NOT NULL,
+  stage INT NOT NULL,
+  epoch BIGINT NOT NULL,
+  chat_id VARCHAR(32) NOT NULL,
+  body TEXT NOT NULL,
+  triggered_at BIGINT NOT NULL,
+  status VARCHAR(12) NOT NULL DEFAULT 'PENDING',
+  next_attempt_at BIGINT NOT NULL,
+  attempts INT NOT NULL DEFAULT 0,
+  lease_token CHAR(36) NULL,
+  lease_until BIGINT NULL,
+  message_id BIGINT NULL,
+  error_code INT NULL,
+  UNIQUE KEY uq_reminder_event (state_id,cycle_no,stage),
+  KEY idx_reminder_ready (status,next_attempt_at,id),
+  KEY idx_reminder_lease (status,lease_until,id),
+  KEY idx_reminder_user (user_id,status),
+  CONSTRAINT fk_reminder_state FOREIGN KEY (state_id) REFERENCES telegram_reminder_state(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

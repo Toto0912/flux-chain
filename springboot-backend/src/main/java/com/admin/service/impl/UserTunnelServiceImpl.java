@@ -80,6 +80,8 @@ public class UserTunnelServiceImpl extends ServiceImpl<UserTunnelMapper, UserTun
         return id == null || speedLimits.forTunnel(id, tunnelId) != null;
     }
 
+    @javax.annotation.Resource private com.admin.telegram.TelegramReminderPlans reminders;
+
     // ========== 公共接口实现 ==========
 
     /**
@@ -91,9 +93,11 @@ public class UserTunnelServiceImpl extends ServiceImpl<UserTunnelMapper, UserTun
      */
     @Override
     @com.admin.common.annotation.SerializeNodePorts
+    @org.springframework.transaction.annotation.Transactional
     public R assignUserTunnel(UserTunnelDto userTunnelDto) {
         if(tunnelService.getById(userTunnelDto.getTunnelId())==null || !intents.ownerExists(userTunnelDto.getUserId()))return R.err("账号或隧道不存在");
         if (!validSpeed(userTunnelDto.getSpeedId(), userTunnelDto.getTunnelId())) return R.err("限速不存在或不属于此隧道，请更换或清除");
+        intents.lockOwner(userTunnelDto.getUserId());
         // 1. 检查权限是否已存在
         if (isUserTunnelPermissionExists(userTunnelDto.getUserId(), userTunnelDto.getTunnelId())) {
             return R.err(ERROR_PERMISSION_EXISTS);
@@ -106,6 +110,7 @@ public class UserTunnelServiceImpl extends ServiceImpl<UserTunnelMapper, UserTun
         boolean success = this.save(userTunnel);
         
         if (success) {
+            reminders.reconcile(userTunnel.getUserId(),true,userTunnel.getId());
             return R.ok(SUCCESS_ASSIGN_MSG);
         }
         
@@ -148,6 +153,7 @@ public class UserTunnelServiceImpl extends ServiceImpl<UserTunnelMapper, UserTun
 
         
         // 4. 删除用户隧道权限记录
+        reminders.suspend(userTunnel.getUserId(),id.longValue(),true);
         boolean success = this.removeById(id);
         return success ? R.ok(SUCCESS_REMOVE_MSG) : R.err(ERROR_PERMISSION_NOT_FOUND);
     }

@@ -11,6 +11,7 @@ printf 'new\n' > docker-compose-v4.yml
 printf 'old\n' > docker-compose.yml
 printf 'sql\n' > gost.sql
 printf 'migration\n' > springboot-backend/src/main/resources/db/upgrade_forward_chain.sql
+printf 'manual recovery\n' > springboot-backend/src/main/resources/db/rebaseline_after_rc1.sql
 export PANEL_IMAGE_MODE=build PANEL_IPV6=0
 for fail in mktemp cp mv; do
   if ( eval "$fail() { return 1; }"; prepare_local_files ); then exit 1; fi
@@ -21,11 +22,11 @@ if (cat(){ return 1; }; docker(){ touch "$scratch/migrated"; }; migrate_database
 # The update archive contains fixed paths. A later rename failure must also undo earlier publications.
 mkdir -p archive/springboot-backend/src/main/resources/db
 printf 'original-v6\n' > docker-compose-v6.yml
-for name in docker-compose-v4.yml docker-compose-v6.yml gost.sql springboot-backend/src/main/resources/db/upgrade_forward_chain.sql; do
+for name in docker-compose-v4.yml docker-compose-v6.yml gost.sql springboot-backend/src/main/resources/db/upgrade_forward_chain.sql springboot-backend/src/main/resources/db/rebaseline_after_rc1.sql; do
   printf 'updated resource\n' > "archive/$name"
 done
 # Match the member names used in actual release packages.
-tar -czf fixture.tar.gz -C archive docker-compose-v4.yml docker-compose-v6.yml gost.sql springboot-backend/src/main/resources/db/upgrade_forward_chain.sql
+tar -czf fixture.tar.gz -C archive docker-compose-v4.yml docker-compose-v6.yml gost.sql springboot-backend/src/main/resources/db/upgrade_forward_chain.sql springboot-backend/src/main/resources/db/rebaseline_after_rc1.sql
 if (
   PANEL_IMAGE_MODE=pull
   fetch_release_file(){ cp fixture.tar.gz "$2"; }

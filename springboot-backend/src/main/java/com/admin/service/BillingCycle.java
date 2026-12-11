@@ -8,6 +8,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class BillingCycle {
+    @javax.annotation.Resource private com.admin.telegram.TelegramReminderPlans reminders;
     private final JdbcTemplate db;
     public BillingCycle(JdbcTemplate db) { this.db = db; }
 
@@ -24,6 +25,12 @@ public class BillingCycle {
 
     @Transactional
     public boolean settle(boolean grant, long id, LocalDate today, Number nextDay) {
+        Long uid = grant ? reminders.lockSubjectOwner(true, id) : Long.valueOf(id);
+        return uid != null && settleLocked(uid, grant, id, today, nextDay);
+    }
+
+    // The grant's owning account must already be locked before obtaining its billing row lock.
+    public boolean settleLocked(long uid, boolean grant, long id, LocalDate today, Number nextDay) {
         String table = grant ? "user_tunnel" : "user";
         var rows = db.queryForList("SELECT flow_reset_time, settled_period FROM " + table + " WHERE id=? FOR UPDATE", id);
         if (rows.isEmpty()) return false;
@@ -38,8 +45,10 @@ public class BillingCycle {
             int newDay = nextDay.intValue();
             baseline = newDay >= 1 && newDay <= 31 ? period(today, newDay) : null;
         }
+        var before=reset?reminders.currentBalance(uid,grant,id):null;
         if (reset || !java.util.Objects.equals(baseline, previous))
             db.update("UPDATE " + table + " SET settled_period=?" + (reset ? ",in_flow=0,out_flow=0" : "") + " WHERE id=?", baseline, id);
+        if(before!=null) reminders.flow(uid,grant,id,before,reminders.currentBalance(uid,grant,id),true);
         return reset;
     }
 }

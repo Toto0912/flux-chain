@@ -8,7 +8,7 @@ export LC_ALL=C
 
 
 # 安装和更新仅使用 Toto0912/flux-chain 的匹配版本资源。
-RELEASE_VERSION="1.2.0-rc.1"
+RELEASE_VERSION="1.2.0"
 RELEASE_URL="https://github.com/Toto0912/flux-chain/releases/download/v$RELEASE_VERSION"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
@@ -140,7 +140,7 @@ prepare_local_files() (
   case "${PANEL_IMAGE_MODE:-pull}" in
     pull)
       fetch_release_file "fluxchain-panel-v$RELEASE_VERSION.tar.gz" "$staged/panel.tar.gz" || return 1
-      for resource in docker-compose-v4.yml docker-compose-v6.yml gost.sql springboot-backend/src/main/resources/db/upgrade_forward_chain.sql; do
+      for resource in docker-compose-v4.yml docker-compose-v6.yml gost.sql springboot-backend/src/main/resources/db/upgrade_forward_chain.sql springboot-backend/src/main/resources/db/rebaseline_after_rc1.sql; do
         if [[ "$resource" == gost.sql && -s "$SCRIPT_DIR/gost.sql" ]]; then
           if [[ "$mode" == install ]]; then
             echo "保留并使用安装目录已有的 gost.sql。"
@@ -155,7 +155,7 @@ prepare_local_files() (
       compose_file="$staged/new/${compose_file##*/}"
       ;;
     build|load)
-      for resource in "$compose_file" "$SCRIPT_DIR/gost.sql" "$SCRIPT_DIR/springboot-backend/src/main/resources/db/upgrade_forward_chain.sql"; do
+      for resource in "$compose_file" "$SCRIPT_DIR/gost.sql" "$SCRIPT_DIR/springboot-backend/src/main/resources/db/upgrade_forward_chain.sql" "$SCRIPT_DIR/springboot-backend/src/main/resources/db/rebaseline_after_rc1.sql"; do
         [[ -s "$resource" ]] || { echo "缺少部署资源：$resource" >&2; return 1; }
       done
       ;;
@@ -243,7 +243,7 @@ check_docker() {
 # 显示菜单
 show_menu() {
   echo "==============================================="
-  echo "          FluxChain v1.2.0-rc.1 面板管理脚本"
+  echo "          FluxChain v1.2.0 面板管理脚本"
   echo "==============================================="
   echo "请选择操作："
   echo "1. 安装面板"
