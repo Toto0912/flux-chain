@@ -2,23 +2,38 @@
 
 ## 安装面板
 
-支持 x86_64 Linux，使用 MySQL 5.7。请预装 Docker Engine、Docker Compose v2、curl、tar、sha256sum；低内存 VPS 请先启用并持久化 swap。
+支持 x86_64 Linux，使用 MySQL 5.7。请先安装 Docker Engine、Docker Compose v2、curl、tar 和 sha256sum。低内存 VPS 请启用 swap 并设置开机自动挂载。
 
-在当前目录执行，无需编译：
+如需导入原项目数据库，请在安装前将备份命名为 `gost.sql`，放到当前目录。**仅全新安装时导入。**
 
 ```bash
 curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/main/panel_install.sh -o panel_install.sh && sudo bash panel_install.sh
 ```
 
-默认前端端口 `6366`、后端端口 `6365`，安装时可修改。全新安装的管理员账号为 `admin_user`，临时口令保存在安装目录的 `.initial-admin-password`（权限 0600）。首次登录只能修改凭据。已初始化的备份保留原账号和密码；仍使用历史默认口令的管理员可在安装主机运行 `bash panel_install.sh init-admin` 领取临时口令。升级后需重新登录。首次改密前迁移安装目录时，请随数据库安全保存匹配的 `.initial-admin-password`（0600）。若文件遗失但仍持有原临时口令，可按脚本提示在安装主机隐藏输入，恢复权限为 0600 的单行文件（末尾换行可选）。此操作可在面板离线时完成。保留原 `.env` 和数据库卷，在原安装目录执行 `bash panel_install.sh update` 续办。已有面板仍在线时也可直接登录改密。仅恢复数据库无法从摘要还原临时口令。
+- **默认端口**　前端 `6366`，后端 `6365`，安装时可修改。
+- **首次登录**　使用 `admin_user` 和安装目录下 `.initial-admin-password` 中的临时密码登录，按提示修改登录信息。
+- **从备份恢复**　使用原管理员账号和密码登录。
 
-### 使用原项目数据库备份
+<details>
+<summary>旧版默认密码与临时密码恢复</summary>
 
-全新安装前，将备份命名为 `gost.sql`，放在 `panel_install.sh` 同目录。脚本优先使用该文件，恢复后使用原账号密码。**仅在新装面板时导入，执行更新等操作不会导入此数据。**
+仍使用旧版默认密码时，在安装主机运行 `bash panel_install.sh init-admin` 获取临时密码。
 
-### 回退到 v1.2.0-rc.1 后再次升级
+首次改密前迁移面板，请一并保存数据库和对应的 `.initial-admin-password`（权限 `0600`）。仅凭数据库无法还原临时密码。
 
-仅当面板实际回退并运行过 2026 年 12 月 9 日发布的原版 rc.1（提交 `686be96`），再次升级时才需要重建个人提醒基线。备份数据库并停止所有面板后端实例，先完成普通数据库迁移，然后使用 MySQL 客户端在面板数据库中手动执行一次安装目录下的 `springboot-backend/src/main/resources/db/rebaseline_after_rc1.sql`，再启动新版面板。在线和离线包均附带该文件。新装、普通升级及重启会保留当前提醒进度。
+若文件丢失但仍记得临时密码，面板在线时可直接登录改密。面板离线时，保留原 `.env` 和数据库卷，在原安装目录运行 `bash panel_install.sh update`，按提示输入原临时密码恢复文件。
+
+</details>
+
+## 更新已有面板
+
+在**原安装目录**执行以下命令，先备份再更新。请保留 `.env` 和数据库卷。
+
+```bash
+sudo bash panel_install.sh backup && curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/main/panel_install.sh -o panel_install.sh && sudo bash panel_install.sh update
+```
+
+更新后请重新登录。可按提示或通过菜单选项 5 清理未使用的旧版 FluxChain 镜像，也可运行 `sudo bash panel_install.sh cleanup`。
 
 ## 安装与更新节点
 
@@ -45,14 +60,6 @@ sudo bash ./install.sh -b ./gost-linux-amd64 -a '面板地址:6365' -s '节点�
 curl -fL --retry 2 https://github.com/Toto0912/flux-chain/releases/download/v1.2.0/install.sh -o install.sh && sudo bash ./install.sh -u
 # 离线更新：上传同版本脚本和新程序后执行
 sudo bash ./install.sh -u -b ./gost-linux-amd64
-```
-
-## 更新已有面板
-
-在原安装目录执行，保留 `.env` 和数据库卷（更新后可交互选择清理旧版镜像，或随时执行 `sudo bash panel_install.sh cleanup` / 菜单选项 5 仅清理严格低于当前版本且未在使用的 FluxChain 镜像）：
-
-```bash
-sudo bash panel_install.sh backup && curl -fL --retry 2 https://raw.githubusercontent.com/Toto0912/flux-chain/main/panel_install.sh -o panel_install.sh && sudo bash panel_install.sh update
 ```
 
 ## 源码构建
